@@ -4,7 +4,8 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Camera, FolderOpen, LayoutGrid, LogOut, Settings } from 'lucide-react';
+import { BookOpen, Camera, FolderOpen, LayoutGrid, LogOut, NotebookPen, Settings } from 'lucide-react';
+import { CollaNoteStudio } from './components/CollaNoteStudio';
 import { LibraryView } from './components/LibraryView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PandaImage } from './components/PandaImage';
@@ -33,6 +34,7 @@ import { AppBackNavController, installAppBackNavigation } from './lib/appBackNav
 import { hydrateCustomFonts, preloadEssentialDocumentFonts } from './lib/fontManager';
 import {
   AppTab,
+  IncomingNotePayload,
   SavedDocument,
   SavedSignature,
   ToolId,
@@ -51,6 +53,7 @@ const NAV_TABS: { id: AppTab; label: string; icon: React.ComponentType<{ classNa
   { id: 'tools', label: 'Công cụ', icon: LayoutGrid },
   { id: 'reader', label: 'Đọc tệp', icon: BookOpen },
   { id: 'scan', label: 'Quét ngay', icon: Camera },
+  { id: 'note', label: 'Ghi chú', icon: NotebookPen },
   { id: 'library', label: 'Thư viện', icon: FolderOpen },
   { id: 'settings', label: 'Cài đặt', icon: Settings },
 ];
@@ -62,6 +65,7 @@ export default function App() {
   const [toolInitialDoc, setToolInitialDoc] = useState<SavedDocument | null>(null);
   const [readerInitialDoc, setReaderInitialDoc] = useState<SavedDocument | null>(null);
   const [toolReturnTab, setToolReturnTab] = useState<AppTab>('tools');
+  const [pendingNotePayload, setPendingNotePayload] = useState<IncomingNotePayload | null>(null);
 
   const [documents, setDocuments] = useState<SavedDocument[]>([]);
   const [signatures, setSignatures] = useState<SavedSignature[]>(() => loadSignatures());
@@ -335,6 +339,23 @@ export default function App() {
     [activeTab, pushNavEntry]
   );
 
+  const handleSendToNote = useCallback(
+    (payload: { title?: string; text?: string; imageDataUrl?: string }) => {
+      setPendingNotePayload({
+        id: Date.now() + Math.random(),
+        ...payload,
+      });
+      pushNavEntry({
+        tab: 'note',
+        tool: null,
+        toolInitialDoc: null,
+        readerInitialDoc: null,
+        returnTab: activeTab,
+      });
+    },
+    [activeTab, pushNavEntry]
+  );
+
   const handleNavTab = (tab: AppTab) => {
     if (tab === 'tools') {
       // Returning to root 'Công cụ' tab cleanly resets stack base if already on another tab
@@ -490,6 +511,7 @@ export default function App() {
             onSaveDocument={handleSaveDocument}
             onSaveSignature={handleSaveSignature}
             onOpenToolWithDoc={handleOpenToolWithDoc}
+            onSendToNote={handleSendToNote}
             onNotify={notify}
           />
         )}
@@ -508,7 +530,17 @@ export default function App() {
             preferences={preferences}
             onSaveDocument={handleSaveDocument}
             onOpenToolWithDoc={handleOpenToolWithDoc}
+            onSendToNote={handleSendToNote}
             onDraftCountChange={setScanDraftCount}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'note' && (
+          <CollaNoteStudio
+            incomingPayload={pendingNotePayload}
+            onConsumeIncoming={() => setPendingNotePayload(null)}
+            onSaveDocument={handleSaveDocument}
             onNotify={notify}
           />
         )}
@@ -544,7 +576,7 @@ export default function App() {
       <footer className="hidden md:block border-t border-[#E2EAE0] bg-white/60">
         <div className="max-w-[1440px] mx-auto px-5 lg:px-6 py-2 flex items-center justify-between text-[11px] text-[#7E8D83]">
           <span>PandaPDF</span>
-          <span>{PDF24_TOOLS.length} công cụ PDF &amp; PPT</span>
+          <span>{PDF24_TOOLS.length} công cụ PDF &amp; PPT · Ghi chú kiểu CollaNote</span>
         </div>
       </footer>
 
@@ -553,7 +585,7 @@ export default function App() {
         aria-label="Điều hướng chính"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#E2EAE0] pb-safe"
       >
-        <div className="grid grid-cols-5 items-center h-[60px]">
+        <div className="grid grid-cols-6 items-center h-[60px]">
           {NAV_TABS.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;

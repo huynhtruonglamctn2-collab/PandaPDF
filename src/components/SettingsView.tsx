@@ -374,10 +374,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {(
                 [
                   { id: 'whiten', label: 'Tự làm trắng' },
+                  { id: 'magic', label: 'Magic Color Pro' },
+                  { id: 'anti-glare', label: 'Khử chói bìa bóng' },
                   { id: 'ink-layer', label: 'Lớp xanh & đỏ' },
                   { id: 'stamp-sign', label: 'Rõ dấu & Chữ ký' },
                   { id: 'flat-clean', label: 'Flat Phẳng sạch' },
-                  { id: 'magic', label: 'Magic Color' },
                   { id: 'bw', label: 'Trắng đen nét' },
                   { id: 'bw-bold', label: 'Đậm chữ hóa đơn' },
                   { id: 'gray-clean', label: 'Xám xóa nền' },

@@ -42,7 +42,7 @@ export interface PdfBookReaderProps {
   onNotify: (msg: string) => void;
 }
 
-type LayoutMode = 'auto' | 'single' | 'double';
+type LayoutMode = 'auto' | 'single' | 'double' | 'double-vertical';
 type ReadingTheme = 'light' | 'sepia' | 'dark';
 
 interface ActiveBook {
@@ -554,13 +554,16 @@ export const PdfBookReader: React.FC<PdfBookReaderProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, [exitFullscreen]);
 
-  // When user taps "Xoay ngang (2 trang)", always show 2 pages side-by-side in 1 frame (when >= 2 pages);
-  // otherwise widescreen slides default to single-slide view and portrait PDFs switch to 2-page on landscape!
-  const isWidescreenDoc = activeBook?.kind === 'ppt' || pageAspect > 1.22;
+  // Respect explicit user layout choices ('single' | 'double' | 'double-vertical') at ALL orientations (including rotated landscape!).
+  // Only in 'auto' mode do we adapt automatically: portrait docs show 2 side-by-side in landscape, widescreen/PPT shows 1 (or user can tap 2 dọc/2 ngang anytime).
+  const isWidescreenDoc = activeBook?.kind === 'ppt' || pageAspect > 1.18;
+  const isVerticalTwoPage = layoutMode === 'double-vertical' && pageCount > 1;
   const isTwoPage =
-    (forceLandscape && pageCount > 1) ||
-    layoutMode === 'double' ||
-    (layoutMode === 'auto' && isLandscapeViewport && !isWidescreenDoc);
+    pageCount > 1 &&
+    (layoutMode === 'double' ||
+      layoutMode === 'double-vertical' ||
+      (layoutMode === 'auto' &&
+        ((forceLandscape && !isWidescreenDoc) || (isLandscapeViewport && !isWidescreenDoc))));
 
   // Unified page/slide renderer with caching & de-duplication
   const renderPageToCache = useCallback(async (pageNum: number): Promise<string | null> => {
@@ -1602,7 +1605,11 @@ export const PdfBookReader: React.FC<PdfBookReaderProps> = ({
   const activePageAspect = isTwoPage
     ? pageAspect
     : pageAspectMapRef.current.get(currentPage) ?? pageAspect;
-  const effectiveAspect = isTwoPage ? activePageAspect * 2 : activePageAspect;
+  const effectiveAspect = isVerticalTwoPage
+    ? activePageAspect * 0.5
+    : isTwoPage
+    ? activePageAspect * 2
+    : activePageAspect;
 
   const fallbackW = isVirtualRotated
     ? Math.max(180, viewportDims.h - 16)
@@ -1699,8 +1706,9 @@ export const PdfBookReader: React.FC<PdfBookReaderProps> = ({
                 {(
                   [
                     { id: 'auto', label: 'Tự động' },
-                    { id: 'single', label: '1 trang' },
-                    { id: 'double', label: '2 trang' },
+                    { id: 'single', label: '1 tờ' },
+                    { id: 'double', label: '2 ngang' },
+                    { id: 'double-vertical', label: '2 dọc' },
                   ] as const
                 ).map((m) => (
                   <button
@@ -1886,20 +1894,23 @@ export const PdfBookReader: React.FC<PdfBookReaderProps> = ({
           </div>
 
           <div className="space-y-1.5">
-            <span className={`text-[11px] font-semibold ${themeStyle.textMuted}`}>Bố cục trang</span>
-            <div className="grid grid-cols-3 gap-1.5">
+            <span className={`text-[11px] font-semibold ${themeStyle.textMuted}`}>
+              Bố cục trang (PDF & PPT)
+            </span>
+            <div className="grid grid-cols-4 gap-1">
               {(
                 [
                   { id: 'auto', label: 'Tự động' },
-                  { id: 'single', label: '1 trang' },
-                  { id: 'double', label: '2 trang' },
+                  { id: 'single', label: '1 tờ' },
+                  { id: 'double', label: '2 ngang' },
+                  { id: 'double-vertical', label: '2 dọc' },
                 ] as const
               ).map((m) => (
                 <button
                   key={m.id}
                   type="button"
                   onClick={() => setLayoutMode(m.id)}
-                  className={`min-h-[38px] rounded-xl text-xs font-bold ${
+                  className={`min-h-[38px] px-1 rounded-xl text-[11px] font-bold ${
                     layoutMode === m.id
                       ? 'bg-[#2F855A] text-white'
                       : `${themeStyle.btnBg} ${themeStyle.textMain}`
@@ -1915,7 +1926,7 @@ export const PdfBookReader: React.FC<PdfBookReaderProps> = ({
               className="w-full min-h-[40px] px-3 rounded-xl bg-[#E6F4EC] border border-[#2F855A]/35 text-[#1F5C3D] text-xs font-extrabold flex items-center justify-center gap-2 active:scale-[0.99] transition-all"
             >
               <RotateCw className="w-3.5 h-3.5" />
-              <span>Xoay ngang toàn màn hình (xem 2 tờ)</span>
+              <span>Xoay ngang toàn màn hình (tùy chọn 1 / 2 tờ)</span>
             </button>
           </div>
 
@@ -2061,13 +2072,28 @@ export const PdfBookReader: React.FC<PdfBookReaderProps> = ({
                 {Math.round(zoom * 100)}% · 1:1
               </button>
             )}
+            {pageCount > 1 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setLayoutMode((m) =>
+                    m === 'single' ? 'double' : m === 'double' ? 'double-vertical' : 'single'
+                  )
+                }
+                className="min-h-[32px] px-2.5 rounded-full bg-white/12 hover:bg-white/20 active:scale-95 text-white text-xs font-bold inline-flex items-center gap-1 transition-all whitespace-nowrap"
+              >
+                <span>
+                  {isVerticalTwoPage ? '2 dọc' : isTwoPage ? '2 ngang' : '1 tờ'}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={toggleFullscreenOrientation}
               className="min-h-[32px] px-2.5 rounded-full bg-white/12 hover:bg-white/20 active:scale-95 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-all whitespace-nowrap"
             >
               <RotateCw className="w-3.5 h-3.5" />
-              <span>{forceLandscape ? 'Xoay dọc' : 'Ngang 2 tờ'}</span>
+              <span>{forceLandscape ? 'Xoay dọc' : 'Xoay ngang'}</span>
             </button>
             <button
               type="button"
@@ -2185,7 +2211,22 @@ export const PdfBookReader: React.FC<PdfBookReaderProps> = ({
                   willChange: hasBookTransform || isGestureActive ? 'transform' : undefined,
                 }}
               >
-              {isTwoPage ? (
+              {isVerticalTwoPage ? (
+                <>
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 rounded-xl shadow-[0_14px_34px_-12px_rgba(15,23,18,0.28)]"
+                  />
+                  <div className="relative w-full h-full grid grid-rows-2 gap-1.5">
+                    <div className="relative w-full h-full min-h-0">
+                      {renderPaperPage(currentSpread.left, 'single')}
+                    </div>
+                    <div className="relative w-full h-full min-h-0">
+                      {renderPaperPage(currentSpread.right, 'single')}
+                    </div>
+                  </div>
+                </>
+              ) : isTwoPage ? (
                 <>
                   <div
                     aria-hidden="true"

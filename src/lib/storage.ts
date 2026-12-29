@@ -1,9 +1,10 @@
-import { SavedDocument, SavedSignature, ScanDraft, ToolId, UserPreferences } from '../types';
+import { NoteBook, SavedDocument, SavedSignature, ScanDraft, ToolId, UserPreferences } from '../types';
 
 const DB_NAME = 'panda_pdf24_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_DOCS = 'documents';
 const STORE_DRAFTS = 'scan_drafts';
+const STORE_NOTES = 'notes';
 export const ACTIVE_DRAFT_ID = 'active_scan_draft';
 
 const SIGNATURES_KEY = 'panda_pdf24_signatures_v1';
@@ -56,6 +57,10 @@ function openDB(): Promise<IDBDatabase> {
         if (!db.objectStoreNames.contains(STORE_DRAFTS)) {
           const draftStore = db.createObjectStore(STORE_DRAFTS, { keyPath: 'id' });
           draftStore.createIndex('updatedAt', 'updatedAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_NOTES)) {
+          const noteStore = db.createObjectStore(STORE_NOTES, { keyPath: 'id' });
+          noteStore.createIndex('updatedAt', 'updatedAt', { unique: false });
         }
       };
       request.onsuccess = () => resolve(request.result);
@@ -195,6 +200,52 @@ export async function getAllNamedScanDrafts(): Promise<ScanDraft[]> {
     });
   } catch {
     return [];
+  }
+}
+
+export async function getAllNotebooks(): Promise<NoteBook[]> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NOTES, 'readonly');
+      const req = tx.objectStore(STORE_NOTES).getAll();
+      req.onsuccess = () => {
+        const list = (req.result as NoteBook[]) || [];
+        list.sort((a, b) => b.updatedAt - a.updatedAt);
+        resolve(list);
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveNotebook(book: NoteBook): Promise<void> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NOTES, 'readwrite');
+      tx.objectStore(STORE_NOTES).put(book);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore storage quota / private mode failures gracefully
+  }
+}
+
+export async function deleteNotebook(id: string): Promise<void> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NOTES, 'readwrite');
+      tx.objectStore(STORE_NOTES).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore gracefully
   }
 }
 

@@ -1,4 +1,4 @@
-import { CornerPoint, FilterPreset, InkLayerOptions } from '../types';
+import { CornerPoint, FilterPreset, InkLayerOptions, ScanEraseStroke } from '../types';
 
 export const DEFAULT_INK_LAYER: InkLayerOptions = {
   keepBlue: true,
@@ -19,6 +19,7 @@ export interface CornerDetectionResult {
   detected: boolean;
   confidence: number; // 0..1
   sharpness?: number; // Center Laplacian variance computed inline with zero extra GPU readback
+  glareRatio?: number; // Fraction (0..1) of blown-out specular glare pixels in center region
 }
 
 export function loadImageFromUrl(src: string): Promise<HTMLImageElement> {
@@ -426,6 +427,7 @@ export function detectDocumentCornersFromSource(
     maxSide?: number;
     seedPoint?: CornerPoint;
     prevCorners?: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
+    plasticSleeve?: boolean;
   }
 ): CornerDetectionResult {
   const rawW =
@@ -446,6 +448,7 @@ export function detectDocumentCornersFromSource(
   }
 
   const maxSide = options?.maxSide ?? 280;
+  const plasticSleeve = Boolean(options?.plasticSleeve);
   const scale = Math.min(1, maxSide / Math.max(rawW, rawH));
   const w = Math.max(60, Math.round(rawW * scale));
   const h = Math.max(60, Math.round(rawH * scale));
@@ -478,10 +481,11 @@ export function detectDocumentCornersFromSource(
     chroma[i] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
   }
 
-  // Inline center Laplacian variance sharpness (~0.06ms, eliminates second canvas readback!)
+  // Inline center Laplacian variance sharpness + specular glare ratio (~0.06ms, zero extra GPU readback!)
   let lapSum = 0;
   let lapSq = 0;
   let lapCnt = 0;
+  let glareCnt = 0;
   const sy0 = Math.max(1, Math.round(h * 0.25));
   const sy1 = Math.min(h - 2, Math.round(h * 0.75));
   const sx0 = Math.max(1, Math.round(w * 0.25));
@@ -490,8 +494,10 @@ export function detectDocumentCornersFromSource(
     const row = y * w;
     for (let x = sx0; x <= sx1; x++) {
       const idx = row + x;
+      const centerL = luma[idx];
+      if (centerL >= 246) glareCnt++;
       const lap =
-        luma[idx - w] + luma[idx + w] + luma[idx - 1] + luma[idx + 1] - (luma[idx] << 2);
+        luma[idx - w] + luma[idx + w] + luma[idx - 1] + luma[idx + 1] - (centerL << 2);
       lapSum += lap;
       lapSq += lap * lap;
       lapCnt++;
@@ -499,6 +505,7 @@ export function detectDocumentCornersFromSource(
   }
   const sharpness =
     lapCnt > 0 ? lapSq / lapCnt - (lapSum / lapCnt) * (lapSum / lapCnt) : 0;
+  const glareRatio = lapCnt > 0 ? glareCnt / lapCnt : 0;
 
   // Stage 1B: Light 3x3 Gaussian denoise + Sobel directional gradient map BEFORE morphological closing.
   // Preserves razor-thin 1-3px paper-on-paper contact shadows & sheet bevels that closing erases!
@@ -759,12 +766,21 @@ export function detectDocumentCornersFromSource(
       const straightness = nG > 1.5 ? Math.max(0, 1 - (tG / (nG + 1.5)) * 1.15) : 0;
 
       let sc = 0;
+      // Suppress false internal specular glare boundaries on glossy plastic sleeves
+      // (lamp reflections create a bright >=240 patch over normal bright paper with zero color change and no shadow valley)
+      const isPlasticGlareBorder =
+        plasticSleeve &&
+        ((bgIn >= 240 && bgOut >= baseL - 28 && bgOut <= 238) ||
+          (bgOut >= 240 && bgIn >= baseL - 28 && bgIn <= 238)) &&
+        cStepArr[k] < 9 &&
+        smValley < 2.2;
+
       // 1) Bidirectional text-free paper-background surface step
-      if (absBg >= 2.8) {
+      if (!isPlasticGlareBorder && absBg >= 2.8) {
         sc = Math.min(1.0, (absBg - 1.4) / 14);
       }
       // 2) Chromaticity tint step (cool white paper vs warm cream desk/sheet)
-      if (cStepArr[k] >= 3.4) {
+      if (!isPlasticGlareBorder && cStepArr[k] >= 3.4) {
         const csVal = Math.min(0.9, (cStepArr[k] - 2.0) / 10.5);
         if (csVal > sc) sc = csVal;
       }
@@ -788,7 +804,14 @@ export function detectDocumentCornersFromSource(
         Math.abs(rawMidArr[k] - rawMidArr[k0]) + Math.abs(rawMidArr[k] - rawMidArr[k2]);
       const smoothAlongEdge = midJitter <= 22;
 
-      if (bothPaperLike && inIsCleanPaper && outIsCleanPaper && isShadowNotInk && smoothAlongEdge) {
+      if (
+        !isPlasticGlareBorder &&
+        bothPaperLike &&
+        inIsCleanPaper &&
+        outIsCleanPaper &&
+        isShadowNotInk &&
+        smoothAlongEdge
+      ) {
         // 3a) Smooth dark contact-shadow valley between two stacked clean sheets
         if (smValley >= 1.8 && smValley <= 48) {
           const vs = Math.min(0.98, (smValley - 1.1) / 7.2) * (0.48 + 0.52 * straightness);
@@ -1836,7 +1859,7 @@ export function detectDocumentCornersFromSource(
   }
 
   if (!bestQuad) {
-    return { corners: DEFAULT_CORNERS, detected: false, confidence: 0, sharpness };
+    return { corners: DEFAULT_CORNERS, detected: false, confidence: 0, sharpness, glareRatio };
   }
 
   // Stage 6: Sub-Pixel ±3px Physical Edge Polish
@@ -1960,14 +1983,19 @@ export function detectDocumentCornersFromSource(
     detected: true,
     confidence: Math.min(0.99, Math.max(0.55, bestScore / 3.2)),
     sharpness,
+    glareRatio,
   };
 }
 
 export async function detectDocumentCornersFromDataUrl(
-  dataUrl: string
+  dataUrl: string,
+  options?: { plasticSleeve?: boolean }
 ): Promise<CornerDetectionResult> {
   const img = await loadImageFromUrl(dataUrl);
-  return detectDocumentCornersFromSource(img, undefined, { maxSide: 360 });
+  return detectDocumentCornersFromSource(img, undefined, {
+    maxSide: 360,
+    plasticSleeve: options?.plasticSleeve,
+  });
 }
 
 // Solve 8x8 linear system A * h = b for planar homography (dest -> src)
@@ -2065,6 +2093,7 @@ interface IlluminationField {
   bgG: Float32Array;
   bgB: Float32Array;
   bgLuma: Float32Array;
+  minLuma: Float32Array; // 5th-percentile local dark floor (used for plastic-sleeve glare haze recovery)
 }
 
 function smoothGrid3x3(src: Float32Array, gw: number, gh: number): Float32Array {
@@ -2094,7 +2123,7 @@ function estimateIlluminationField(
   w: number,
   h: number
 ): IlluminationField {
-  // Finer macro grid tracks sharper phone/hand shadows tightly without text halos
+  // Finer macro grid tracks sharper phone/hand shadows & plastic glare hotspots tightly without text halos
   const gw = Math.max(16, Math.min(32, Math.round(w / 68)));
   const gh = Math.max(16, Math.min(40, Math.round(h / 68)));
   const cellW = w / gw;
@@ -2104,6 +2133,7 @@ function estimateIlluminationField(
   let bgG: Float32Array = new Float32Array(gw * gh);
   let bgB: Float32Array = new Float32Array(gw * gh);
   let bgLuma: Float32Array = new Float32Array(gw * gh);
+  let minLuma: Float32Array = new Float32Array(gw * gh);
 
   const histR = new Int32Array(256);
   const histG = new Int32Array(256);
@@ -2156,8 +2186,10 @@ function estimateIlluminationField(
         bgG[idx] = Math.max(45, pickPercentile(histG, count, 0.9));
         bgB[idx] = Math.max(45, pickPercentile(histB, count, 0.9));
         bgLuma[idx] = Math.max(45, pickPercentile(histL, count, 0.9));
+        minLuma[idx] = pickPercentile(histL, count, 0.05);
       } else {
         bgR[idx] = bgG[idx] = bgB[idx] = bgLuma[idx] = 246;
+        minLuma[idx] = 246;
       }
     }
   }
@@ -2181,8 +2213,9 @@ function estimateIlluminationField(
   bgG = smoothGrid3x3(bgG, gw, gh);
   bgB = smoothGrid3x3(bgB, gw, gh);
   bgLuma = smoothGrid3x3(bgLuma, gw, gh);
+  minLuma = smoothGrid3x3(smoothGrid3x3(minLuma, gw, gh), gw, gh);
 
-  return { gw, gh, bgR, bgG, bgB, bgLuma };
+  return { gw, gh, bgR, bgG, bgB, bgLuma, minLuma };
 }
 
 function sampleFieldBilinear(
@@ -2305,9 +2338,10 @@ function applyDocumentFilter(
   const cVal = contrast * 2.0;
   const cFactor = (259 * (cVal + 255)) / (255 * (259 - cVal));
 
-  // === SMOOTH FULL-PAGE FLAT-FIELD COLOR FILTERS ===
+  // === SMOOTH FULL-PAGE FLAT-FIELD COLOR FILTERS (+ ANTI-GLARE PLASTIC SLEEVE & CAMSCANNER MAGIC COLOR PRO) ===
   if (
     filter === 'whiten' ||
+    filter === 'anti-glare' ||
     filter === 'flat-clean' ||
     filter === 'stamp-sign' ||
     filter === 'magic' ||
@@ -2316,6 +2350,7 @@ function applyDocumentFilter(
     filter === 'gray-clean'
   ) {
     const field = estimateIlluminationField(data, w, h);
+    const isAntiGlare = filter === 'anti-glare';
 
     // Measure page-wide paper color cast (yellow/pink/blue/green/ivory paper vs neutral white)
     // Using 72nd-percentile across illumination cells prevents a localized colored photo/banner
@@ -2332,7 +2367,7 @@ function applyDocumentFilter(
     // Automatically ramps 0 -> 1 when scanning colored/tinted paper (yellow, pink, blue, green, kraft)
     const coloredPaperFactor = smoothstep(11, 38, pagePaperCast);
 
-    // Base white-balance & leveling strengths (automatically boosted on colored paper!)
+    // Base white-balance & leveling strengths (automatically boosted on colored paper & plastic glare!)
     const baseWb =
       filter === 'vivid-doc'
         ? 0.56
@@ -2340,6 +2375,8 @@ function applyDocumentFilter(
         ? 0.68
         : filter === 'whiten'
         ? 0.88
+        : isAntiGlare
+        ? 0.96
         : 0.94;
     const wbStrength =
       filter === 'warm-book'
@@ -2353,23 +2390,27 @@ function applyDocumentFilter(
         ? 0.9
         : filter === 'warm-book'
         ? 0.88
+        : isAntiGlare
+        ? 0.98
         : 0.96;
     const levelStrength = baseLevel + (1 - baseLevel) * (coloredPaperFactor * 0.72);
 
-    // Clean bright white paper targets (~254) so scanned pages blend seamlessly onto pure white PDF paper
-    const paperNormCeiling = filter === 'warm-book' ? 242 : 252;
-    const paperTargetR = filter === 'warm-book' ? 248 : 254;
-    const paperTargetG = filter === 'warm-book' ? 243 : 254;
-    const paperTargetB = filter === 'warm-book' ? 231 : 254;
-    const gainCap = 3.25 + coloredPaperFactor * 0.65; // handles heavy shadows & colored paper cleanly
+    // Clean bright white paper targets (~254-255, CamScanner Magic Color Pro hits spotless 255!)
+    const paperNormCeiling = filter === 'warm-book' ? 242 : isAntiGlare || filter === 'magic' ? 254 : 252;
+    const paperTargetR = filter === 'warm-book' ? 248 : filter === 'magic' || isAntiGlare ? 255 : 254;
+    const paperTargetG = filter === 'warm-book' ? 243 : filter === 'magic' || isAntiGlare ? 255 : 254;
+    const paperTargetB = filter === 'warm-book' ? 231 : filter === 'magic' || isAntiGlare ? 255 : 254;
+    const gainCap = (isAntiGlare ? 3.55 : 3.25) + coloredPaperFactor * 0.65;
 
     const whiteKneeStart =
-      filter === 'flat-clean'
+      filter === 'magic'
+        ? 192
+        : isAntiGlare
+        ? 194
+        : filter === 'flat-clean'
         ? 196
         : filter === 'stamp-sign'
         ? 196
-        : filter === 'magic'
-        ? 198
         : filter === 'whiten'
         ? 198
         : filter === 'gray-clean'
@@ -2380,12 +2421,14 @@ function applyDocumentFilter(
 
     // Selective ink-depth gamma (> 1.0 deepens ALL printed text & Vietnamese diacritics while keeping paper spotless!)
     const inkGamma =
-      filter === 'stamp-sign'
+      isAntiGlare
+        ? 1.88
+        : filter === 'magic'
+        ? 1.78
+        : filter === 'stamp-sign'
         ? 1.72
         : filter === 'flat-clean'
         ? 1.66
-        : filter === 'magic'
-        ? 1.64
         : filter === 'gray-clean'
         ? 1.68
         : filter === 'whiten'
@@ -2395,12 +2438,14 @@ function applyDocumentFilter(
         : 1.42;
 
     const colorVib =
-      filter === 'stamp-sign'
-        ? 1.24
-        : filter === 'magic'
-        ? 1.18
+      filter === 'magic'
+        ? 1.36
+        : isAntiGlare
+        ? 1.32
+        : filter === 'stamp-sign'
+        ? 1.26
         : filter === 'vivid-doc'
-        ? 1.14
+        ? 1.16
         : filter === 'flat-clean'
         ? 1.08
         : filter === 'whiten'
@@ -2429,7 +2474,7 @@ function applyDocumentFilter(
         const targetG = locL * (1 - wbStrength) + locG * wbStrength;
         const targetB = locL * (1 - wbStrength) + locB * wbStrength;
 
-        // Equalize local paper background to crisp bright white (~252)
+        // Equalize local paper background to crisp bright white (~252-254)
         const gainR = Math.min(gainCap, paperNormCeiling / Math.max(42, targetR));
         const gainG = Math.min(gainCap, paperNormCeiling / Math.max(42, targetG));
         const gainB = Math.min(gainCap, paperNormCeiling / Math.max(42, targetB));
@@ -2437,6 +2482,27 @@ function applyDocumentFilter(
         let r = origR * (1 - levelStrength + levelStrength * gainR);
         let g = origG * (1 - levelStrength + levelStrength * gainG);
         let b = origB * (1 - levelStrength + levelStrength * gainB);
+
+        // === PLASTIC SLEEVE ANTI-GLARE VEIL SUBTRACTION & BLACK-POINT RECOVERY ===
+        // Glossy plastic sleeves add specular white reflection (+V) over ink, turning black text
+        // into washed-out pale gray & fading red/blue stamps. Subtracting the local additive veil
+        // restores crisp black text & rich stamp colors while leaving clean paper regions spotless!
+        if (isAntiGlare) {
+          const locMin = sampleFieldBilinear(field.minLuma, field.gw, field.gh, nx, ny);
+          const localRange = Math.max(0, locL - locMin);
+          const normMin = (locMin / Math.max(42, locL)) * paperNormCeiling;
+          // Only activate dehazing in regions that actually contain washed-out ink/stamps under haze
+          const glareW =
+            smoothstep(42, 108, normMin) * smoothstep(10, 28, localRange);
+          if (glareW > 0.005) {
+            const veil = Math.min(136, (normMin - 26) * 0.78) * glareW;
+            const denom = Math.max(76, paperNormCeiling - veil);
+            const invScale = paperNormCeiling / denom;
+            r = Math.max(0, (r - veil) * invScale);
+            g = Math.max(0, (g - veil) * invScale);
+            b = Math.max(0, (b - veil) * invScale);
+          }
+        }
 
         // Clean Grayscale mode (deep rich ink + spotless bright white paper)
         if (filter === 'gray-clean') {
@@ -2453,7 +2519,7 @@ function applyDocumentFilter(
           continue;
         }
 
-        // Measure chromaticity AFTER paper white-balancing:
+        // Measure chromaticity AFTER paper white-balancing (& plastic glare subtraction):
         // Colored paper background now has near-zero chroma, while blue pens & red stamps stay vivid!
         const nrClamp = clampByte(r);
         const ngClamp = clampByte(g);
@@ -2464,7 +2530,9 @@ function applyDocumentFilter(
         const luma = 0.299 * r + 0.587 * g + 0.114 * b;
 
         const stampInk =
-          filter === 'stamp-sign' ? classifyBlueRedInk(nrClamp, ngClamp, nbClamp, 72) : null;
+          filter === 'stamp-sign' || filter === 'magic' || isAntiGlare
+            ? classifyBlueRedInk(nrClamp, ngClamp, nbClamp, isAntiGlare ? 76 : 70)
+            : null;
 
         // On colored paper, raise chroma gate slightly so residual tinted grain still whitens cleanly
         const chromaLo = 14 + coloredPaperFactor * 8;
@@ -2474,28 +2542,31 @@ function applyDocumentFilter(
           colorMask = Math.max(colorMask, Math.min(1, (stampInk.blue + stampInk.red) * 1.15));
         }
 
-        // Selective Ink & Text Deepening Curve anchored at paperNormCeiling (252):
+        // Selective Ink & Text Deepening Curve anchored at paperNormCeiling:
         // Deepens faint strokes, printed text, and table lines while keeping paper pure white!
         const uNorm = Math.max(0, Math.min(1, luma / paperNormCeiling));
         if (uNorm < 0.96 && luma > 0.5) {
           // Slightly gentler gamma on vivid photos/stamps so colors stay rich rather than muddy
-          const effGamma = 1 + (inkGamma - 1) * (1 - colorMask * 0.38);
+          const effGamma = 1 + (inkGamma - 1) * (1 - colorMask * 0.42);
           const targetLuma = Math.pow(uNorm, effGamma) * paperNormCeiling;
           const inkScale = targetLuma / luma;
           r *= inkScale;
           g *= inkScale;
           b *= inkScale;
 
-          // Neutralize subtle residual paper tint on dark neutral printed text (black text stays crisp black!)
-          if (coloredPaperFactor > 0.08 && colorMask < 0.35) {
-            const darkNeutralW = (1 - colorMask / 0.35) * (1 - smoothstep(115, 205, targetLuma)) * (0.55 * coloredPaperFactor);
+          // Neutralize subtle residual tint on dark neutral printed text (black text stays crisp laser-black!)
+          if ((coloredPaperFactor > 0.08 || isAntiGlare || filter === 'magic') && colorMask < 0.32) {
+            const neutralStr =
+              isAntiGlare || filter === 'magic' ? 0.58 : 0.55 * coloredPaperFactor;
+            const darkNeutralW =
+              (1 - colorMask / 0.32) * (1 - smoothstep(115, 200, targetLuma)) * neutralStr;
             r = r + (targetLuma - r) * darkNeutralW;
             g = g + (targetLuma - g) * darkNeutralW;
             b = b + (targetLuma - b) * darkNeutralW;
           }
         }
 
-        // Smooth paper-whitening shoulder -> clean, spotless white paper (~254) with zero gray cast!
+        // Smooth paper-whitening shoulder -> clean, spotless white paper (~254-255) with zero gray cast!
         const postLuma = 0.299 * r + 0.587 * g + 0.114 * b;
         const paperMask = (1 - colorMask * 0.94) * smoothstep(whiteKneeStart, 244, postLuma);
         if (paperMask > 0.001) {
@@ -2504,7 +2575,7 @@ function applyDocumentFilter(
           b = b + (paperTargetB - b) * paperMask;
         }
 
-        // Subtle, natural color richness on genuine colored ink (red stamps / blue signatures)
+        // Vivid, natural color richness on genuine colored ink (red stamps / blue signatures / charts)
         if (colorVib > 1.005 && colorMask > 0.01) {
           const curL = 0.299 * r + 0.587 * g + 0.114 * b;
           const vib = 1 + (colorVib - 1) * colorMask;
@@ -2512,19 +2583,20 @@ function applyDocumentFilter(
           g = curL + (g - curL) * vib;
           b = curL + (b - curL) * vib;
 
-          // In stamp-sign mode, smoothly deepen faint red stamps & blue signatures using HSV ink classification
+          // Deepen faint red stamps & blue signatures in stamp-sign, Magic Color Pro & Anti-Glare modes
           if (stampInk) {
+            const boostScale = filter === 'stamp-sign' ? 1.0 : isAntiGlare ? 0.92 : 0.72;
             if (stampInk.red > 0.01) {
-              const rw = stampInk.red;
-              r = r + (202 - r) * (0.3 * rw);
-              g *= 1 - 0.26 * rw;
-              b *= 1 - 0.26 * rw;
+              const rw = stampInk.red * boostScale;
+              r = r + (206 - r) * (0.32 * rw);
+              g *= 1 - 0.28 * rw;
+              b *= 1 - 0.28 * rw;
             }
             if (stampInk.blue > 0.01) {
-              const bw = stampInk.blue;
-              r *= 1 - 0.3 * bw;
-              g *= 1 - 0.17 * bw;
-              b = b + (186 - b) * (0.24 * bw);
+              const bw = stampInk.blue * boostScale;
+              r *= 1 - 0.32 * bw;
+              g *= 1 - 0.18 * bw;
+              b = b + (190 - b) * (0.26 * bw);
             }
           }
         }
@@ -2875,6 +2947,81 @@ export function applyAdaptiveSharpen(imageData: ImageData, amount: number): Imag
   return imageData;
 }
 
+/**
+ * CamScanner-style Magic Eraser (Finger, Binder Hole & Stain Removal):
+ * Samples the clean bright surrounding paper tone around each user brush stroke
+ * and softly blends out thumbs, shadow corners, binder holes, or stray stains.
+ */
+function applyEraseStrokesToCanvas(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  strokes: ScanEraseStroke[]
+): void {
+  if (!strokes || strokes.length === 0) return;
+  const minSide = Math.min(w, h);
+  const imgData = ctx.getImageData(0, 0, w, h).data;
+
+  const samplePaperColorNear = (cx: number, cy: number, radPx: number): string => {
+    const rSamples: number[] = [];
+    const gSamples: number[] = [];
+    const bSamples: number[] = [];
+    const ringR1 = Math.max(8, radPx * 1.35);
+    const ringR2 = Math.max(16, radPx * 2.15);
+    for (let k = 0; k < 24; k++) {
+      const ang = (k / 24) * Math.PI * 2;
+      for (const rr of [ringR1, ringR2]) {
+        const sx = Math.round(cx + Math.cos(ang) * rr);
+        const sy = Math.round(cy + Math.sin(ang) * rr);
+        if (sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1) {
+          const p = (sy * w + sx) * 4;
+          rSamples.push(imgData[p]);
+          gSamples.push(imgData[p + 1]);
+          bSamples.push(imgData[p + 2]);
+        }
+      }
+    }
+    if (rSamples.length < 4) return '#FFFFFF';
+    rSamples.sort((a, b) => a - b);
+    gSamples.sort((a, b) => a - b);
+    bSamples.sort((a, b) => a - b);
+    // 78th percentile picks clean bright paper tone (ignoring nearby ink strokes or thumb skin)
+    const idx = Math.min(rSamples.length - 1, Math.floor(rSamples.length * 0.78));
+    return `rgb(${rSamples[idx]}, ${gSamples[idx]}, ${bSamples[idx]})`;
+  };
+
+  for (const stroke of strokes) {
+    if (!stroke.points || stroke.points.length === 0) continue;
+    const radPx = Math.max(6, Math.round(stroke.radius * minSide));
+    const midPt = stroke.points[Math.floor(stroke.points.length / 2)];
+    const fillCol = samplePaperColorNear(midPt.x * w, midPt.y * h, radPx);
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = fillCol;
+    ctx.fillStyle = fillCol;
+    ctx.shadowColor = fillCol;
+    ctx.shadowBlur = Math.max(3, Math.round(radPx * 0.25));
+
+    if (stroke.points.length === 1) {
+      const pt = stroke.points[0];
+      ctx.beginPath();
+      ctx.arc(pt.x * w, pt.y * h, radPx, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.lineWidth = radPx * 2;
+      ctx.beginPath();
+      ctx.moveTo(stroke.points[0].x * w, stroke.points[0].y * h);
+      for (let i = 1; i < stroke.points.length; i++) {
+        ctx.lineTo(stroke.points[i].x * w, stroke.points[i].y * h);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
 export async function processScanPage(options: {
   originalDataUrl: string;
   corners: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
@@ -2884,6 +3031,8 @@ export async function processScanPage(options: {
   contrast: number;
   sharpness?: number; // 0..100 (default 60 — razor-crisp document text)
   rotation: number;
+  skewAngle?: number; // fine deskew in degrees (-8..+8)
+  eraseStrokes?: ScanEraseStroke[];
   maxDimension?: number;
 }): Promise<{ dataUrl: string; width: number; height: number }> {
   const {
@@ -2895,6 +3044,8 @@ export async function processScanPage(options: {
     contrast,
     sharpness = 60,
     rotation,
+    skewAngle = 0,
+    eraseStrokes,
     maxDimension = 2800,
   } = options;
 
@@ -3048,12 +3199,14 @@ export async function processScanPage(options: {
     warpCtx.putImageData(dstImgData, 0, 0);
   }
 
-  // Apply natural document filter + dual-scale luminance text sharpening
+  // Apply natural document filter + dual-scale luminance text sharpening (extra clarity for anti-glare sleeve!)
   const sharpenFactor =
     maxDimension <= 300
       ? 0
       : filter === 'original'
       ? Math.max(0, (sharpness - 20) / 80) * 0.92
+      : filter === 'anti-glare'
+      ? (sharpness / 100) * 1.72
       : (sharpness / 100) * 1.48;
 
   if (filter !== 'original' || brightness !== 0 || contrast !== 0 || sharpenFactor > 0.02) {
@@ -3087,11 +3240,298 @@ export async function processScanPage(options: {
     finalCanvas = rotCanvas;
   }
 
+  // Apply fine micro-deskew rotation (-8°..+8°) filling exposed corners with clean paper white
+  if (Math.abs(skewAngle) >= 0.15) {
+    const clampedSkew = Math.max(-8, Math.min(8, skewAngle));
+    const deskewCanvas = document.createElement('canvas');
+    deskewCanvas.width = finalCanvas.width;
+    deskewCanvas.height = finalCanvas.height;
+    const dCtx = deskewCanvas.getContext('2d');
+    if (dCtx) {
+      dCtx.fillStyle = filter === 'warm-book' ? '#F8F3E7' : '#FFFFFF';
+      dCtx.fillRect(0, 0, deskewCanvas.width, deskewCanvas.height);
+      dCtx.imageSmoothingEnabled = true;
+      dCtx.imageSmoothingQuality = 'high';
+      dCtx.translate(deskewCanvas.width / 2, deskewCanvas.height / 2);
+      dCtx.rotate((clampedSkew * Math.PI) / 180);
+      dCtx.drawImage(finalCanvas, -finalCanvas.width / 2, -finalCanvas.height / 2);
+    }
+    finalCanvas = deskewCanvas;
+  }
+
+  // Replay CamScanner-style Magic Eraser strokes (fingers, binder holes, stains) in final display space
+  if (eraseStrokes && eraseStrokes.length > 0) {
+    const eCtx = finalCanvas.getContext('2d', { willReadFrequently: true });
+    if (eCtx) {
+      applyEraseStrokesToCanvas(eCtx, finalCanvas.width, finalCanvas.height, eraseStrokes);
+    }
+  }
+
   return {
     dataUrl: finalCanvas.toDataURL('image/jpeg', 0.96),
     width: finalCanvas.width,
     height: finalCanvas.height,
   };
+}
+
+/**
+ * Automatic Text-Line Micro-Deskew Detector (-6°..+6° in 0.25° steps):
+ * Maximizes the variance of horizontal ink projection profiles so tilted text rows snap dead-level.
+ */
+export async function detectMicroSkewAngle(
+  dataUrl: string
+): Promise<{ angleDeg: number; confidence: number }> {
+  const img = await loadImageFromUrl(dataUrl);
+  const maxSide = 360;
+  const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+  const w = Math.max(80, Math.round(img.width * scale));
+  const h = Math.max(80, Math.round(img.height * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { angleDeg: 0, confidence: 0 };
+  ctx.drawImage(img, 0, 0, w, h);
+  const data = ctx.getImageData(0, 0, w, h).data;
+
+  // Extract dark ink pixel coordinates inside inner 84% body (ignoring outer margin borders)
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const x0 = Math.floor(w * 0.08);
+  const x1 = Math.ceil(w * 0.92);
+  const y0 = Math.floor(h * 0.08);
+  const y1 = Math.ceil(h * 0.92);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+
+  for (let y = y0; y < y1; y += 2) {
+    const row = y * w;
+    for (let x = x0; x < x1; x += 2) {
+      const p = (row + x) * 4;
+      const lum = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+      if (lum < 155) {
+        xs.push(x - cx);
+        ys.push(y - cy);
+      }
+    }
+  }
+
+  if (xs.length < 120) {
+    return { angleDeg: 0, confidence: 0 };
+  }
+
+  const bins = new Int32Array(h + 40);
+  const evalAngle = (deg: number): number => {
+    bins.fill(0);
+    const rad = (deg * Math.PI) / 180;
+    const sn = Math.sin(rad);
+    const cs = Math.cos(rad);
+    const off = Math.floor(cy) + 20;
+    for (let i = 0; i < xs.length; i++) {
+      const ry = Math.round(xs[i] * sn + ys[i] * cs) + off;
+      if (ry >= 0 && ry < bins.length) bins[ry]++;
+    }
+    let sumSq = 0;
+    for (let b = 0; b < bins.length; b++) {
+      const v = bins[b];
+      if (v > 0) sumSq += v * v;
+    }
+    return sumSq;
+  };
+
+  const zeroScore = evalAngle(0);
+  let bestAngle = 0;
+  let bestScore = zeroScore;
+
+  // Coarse 0.5° sweep (-6°..+6°) then fine 0.25° polish around winner
+  for (let deg = -6; deg <= 6; deg += 0.5) {
+    const s = evalAngle(deg);
+    if (s > bestScore) {
+      bestScore = s;
+      bestAngle = deg;
+    }
+  }
+  for (let dd = -0.5; dd <= 0.5; dd += 0.25) {
+    const cand = Math.max(-6, Math.min(6, bestAngle + dd));
+    const s = evalAngle(cand);
+    if (s > bestScore) {
+      bestScore = s;
+      bestAngle = cand;
+    }
+  }
+
+  const gainRatio = zeroScore > 0 ? (bestScore - zeroScore) / zeroScore : 0;
+  if (Math.abs(bestAngle) < 0.25 || gainRatio < 0.035) {
+    return { angleDeg: 0, confidence: 0 };
+  }
+  return {
+    angleDeg: Math.round(bestAngle * 4) / 4,
+    confidence: Math.min(1, gainRatio * 4),
+  };
+}
+
+/**
+ * CamScanner Book Spread Splitter (2-Page Book Mode):
+ * Warps an open 2-page book spread, auto-detects the exact dark spine/gutter column,
+ * levels out the curved book-spine shadow along the inner seam, and returns 2 independent high-res pages!
+ */
+export async function splitBookSpreadPage(options: {
+  originalDataUrl: string;
+  corners: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
+  filter: FilterPreset;
+  inkLayer?: InkLayerOptions;
+  brightness: number;
+  contrast: number;
+  sharpness?: number;
+  rotation?: number;
+}): Promise<{
+  left: { dataUrl: string; width: number; height: number };
+  right: { dataUrl: string; width: number; height: number };
+  spineRatio: number;
+}> {
+  // 1) Warp the entire 2-page spread cleanly in original color first (high resolution)
+  const rawSpread = await processScanPage({
+    originalDataUrl: options.originalDataUrl,
+    corners: options.corners,
+    filter: 'original',
+    brightness: 0,
+    contrast: 0,
+    sharpness: 0,
+    rotation: options.rotation ?? 0,
+    maxDimension: 3200,
+  });
+
+  const spreadImg = await loadImageFromUrl(rawSpread.dataUrl);
+  const sw = spreadImg.width;
+  const sh = spreadImg.height;
+
+  const spreadCanvas = document.createElement('canvas');
+  spreadCanvas.width = sw;
+  spreadCanvas.height = sh;
+  const sCtx = spreadCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sCtx) throw new Error('Canvas context unavailable');
+  sCtx.drawImage(spreadImg, 0, 0, sw, sh);
+
+  // 2) Auto-locate book spine/gutter column inside [43%..57%] via minimum vertical luminance
+  const imgData = sCtx.getImageData(0, 0, sw, sh);
+  const data = imgData.data;
+  const xMin = Math.floor(sw * 0.43);
+  const xMax = Math.ceil(sw * 0.57);
+  const yStart = Math.floor(sh * 0.12);
+  const yEnd = Math.ceil(sh * 0.88);
+  const yStep = Math.max(1, Math.floor((yEnd - yStart) / 140));
+
+  let bestSpineX = Math.round(sw * 0.5);
+  let lowestColMean = 1e9;
+  const colMeans = new Float32Array(xMax - xMin + 1);
+  for (let x = xMin; x <= xMax; x++) {
+    let sum = 0;
+    let cnt = 0;
+    for (let y = yStart; y < yEnd; y += yStep) {
+      const p = (y * sw + x) * 4;
+      sum += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+      cnt++;
+    }
+    colMeans[x - xMin] = cnt > 0 ? sum / cnt : 255;
+  }
+  // Smooth column profile across ±4px window to ignore single stray characters
+  for (let i = 4; i < colMeans.length - 4; i++) {
+    let acc = 0;
+    for (let k = -4; k <= 4; k++) acc += colMeans[i + k];
+    const mean = acc / 9;
+    // Slight preference toward exact center when flat (no strong spine shadow)
+    const centerBias = Math.abs(xMin + i - sw * 0.5) * 0.08;
+    if (mean + centerBias < lowestColMean) {
+      lowestColMean = mean + centerBias;
+      bestSpineX = xMin + i;
+    }
+  }
+
+  // 3) Trim 0.8% dark inner spine crease on each side and crop Left & Right independent pages
+  const seamTrim = Math.max(2, Math.round(sw * 0.008));
+  const leftW = Math.max(120, bestSpineX - seamTrim);
+  const rightX = Math.min(sw - 120, bestSpineX + seamTrim);
+  const rightW = Math.max(120, sw - rightX);
+
+  const renderHalf = async (
+    sx: number,
+    cropW: number,
+    gutterSide: 'right' | 'left'
+  ): Promise<{ dataUrl: string; width: number; height: number }> => {
+    const c = document.createElement('canvas');
+    c.width = cropW;
+    c.height = sh;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas context unavailable');
+    ctx.drawImage(spreadCanvas, sx, 0, cropW, sh, 0, 0, cropW, sh);
+
+    // Pre-lift the curved book-spine shadow band (inner 10% edge) before main illumination leveling
+    const halfData = ctx.getImageData(0, 0, cropW, sh);
+    const hd = halfData.data;
+    const gutterBand = Math.max(12, Math.round(cropW * 0.11));
+    // Measure reference clean paper brightness just outside the gutter band
+    let refSum = 0;
+    let refCnt = 0;
+    const refX = gutterSide === 'right' ? Math.max(0, cropW - gutterBand - 12) : Math.min(cropW - 1, gutterBand + 12);
+    for (let y = Math.floor(sh * 0.1); y < Math.floor(sh * 0.9); y += 6) {
+      const p = (y * cropW + refX) * 4;
+      const l = 0.299 * hd[p] + 0.587 * hd[p + 1] + 0.114 * hd[p + 2];
+      if (l > 130) {
+        refSum += l;
+        refCnt++;
+      }
+    }
+    const refPaperL = refCnt > 10 ? refSum / refCnt : 210;
+
+    for (let gx = 0; gx < gutterBand; gx++) {
+      const x = gutterSide === 'right' ? cropW - 1 - gx : gx;
+      let colP85 = 0;
+      const samples: number[] = [];
+      for (let y = Math.floor(sh * 0.08); y < Math.floor(sh * 0.92); y += 8) {
+        const p = (y * cropW + x) * 4;
+        samples.push(0.299 * hd[p] + 0.587 * hd[p + 1] + 0.114 * hd[p + 2]);
+      }
+      if (samples.length > 4) {
+        samples.sort((a, b) => a - b);
+        colP85 = samples[Math.floor(samples.length * 0.85)];
+      }
+      if (colP85 > 45 && colP85 < refPaperL - 6) {
+        const tFalloff = 1 - gx / gutterBand;
+        const gain = 1 + (Math.min(2.4, refPaperL / colP85) - 1) * (0.45 + 0.55 * tFalloff);
+        for (let y = 0; y < sh; y++) {
+          const p = (y * cropW + x) * 4;
+          hd[p] = clampByte(hd[p] * gain);
+          hd[p + 1] = clampByte(hd[p + 1] * gain);
+          hd[p + 2] = clampByte(hd[p + 2] * gain);
+        }
+      }
+    }
+
+    if (options.filter !== 'original' || options.brightness !== 0 || options.contrast !== 0) {
+      applyDocumentFilter(halfData, options.filter, options.brightness, options.contrast, options.inkLayer);
+    }
+    const sharp = options.sharpness ?? 60;
+    const sf =
+      options.filter === 'original'
+        ? Math.max(0, (sharp - 20) / 80) * 0.92
+        : options.filter === 'anti-glare'
+        ? (sharp / 100) * 1.72
+        : (sharp / 100) * 1.48;
+    if (sf > 0.02) {
+      applyAdaptiveSharpen(halfData, sf);
+    }
+    ctx.putImageData(halfData, 0, 0);
+    return {
+      dataUrl: c.toDataURL('image/jpeg', 0.96),
+      width: cropW,
+      height: sh,
+    };
+  };
+
+  const left = await renderHalf(0, leftW, 'right');
+  const right = await renderHalf(rightX, rightW, 'left');
+  return { left, right, spineRatio: bestSpineX / sw };
 }
 
 /**
@@ -3144,6 +3584,80 @@ export async function combineIdCardOnA4(
 
   drawCard(frontImg, a4H * 0.29, 'Mặt trước');
   drawCard(backImg, a4H * 0.71, 'Mặt sau');
+
+  return {
+    dataUrl: canvas.toDataURL('image/jpeg', 0.94),
+    width: a4W,
+    height: a4H,
+  };
+}
+
+/**
+ * Combine 2 or 4 scanned cards/receipts/IDs cleanly onto a single crisp 300-DPI A4 page
+ * (2-up vertical stack or 4-up 2×2 grid with subtle cut-line borders).
+ */
+export async function combineImagesGridOnA4(
+  dataUrls: string[],
+  layout: '2up' | '4up' = '2up',
+  labels?: string[]
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const slice = dataUrls.slice(0, layout === '4up' ? 4 : 2);
+  if (slice.length === 0) throw new Error('Không có ảnh để ghép');
+  const imgs = await Promise.all(slice.map((u) => loadImageFromUrl(u)));
+
+  const a4W = 2480;
+  const a4H = 3508;
+  const canvas = document.createElement('canvas');
+  canvas.width = a4W;
+  canvas.height = a4H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, a4W, a4H);
+
+  const cols = layout === '4up' ? 2 : 1;
+  const rows = 2;
+  const outerPadX = 110;
+  const outerPadY = 130;
+  const gapX = 76;
+  const gapY = 96;
+  const cellW = (a4W - outerPadX * 2 - gapX * (cols - 1)) / cols;
+  const cellH = (a4H - outerPadY * 2 - gapY * (rows - 1)) / rows;
+
+  imgs.forEach((img, idx) => {
+    const col = idx % cols;
+    const row = Math.floor(idx / cols);
+    const cellX = outerPadX + col * (cellW + gapX);
+    const cellY = outerPadY + row * (cellH + gapY);
+    const labelSpace = labels?.[idx] ? 52 : 0;
+    const maxW = cellW - 24;
+    const maxH = cellH - labelSpace - 24;
+    const scale = Math.min(maxW / Math.max(1, img.width), maxH / Math.max(1, img.height));
+    const drawW = img.width * scale;
+    const drawH = img.height * scale;
+    const x = cellX + (cellW - drawW) / 2;
+    const y = cellY + labelSpace + (cellH - labelSpace - drawH) / 2;
+
+    ctx.save();
+    ctx.strokeStyle = '#D5DFD5';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([12, 8]);
+    ctx.strokeRect(cellX, cellY, cellW, cellH);
+    ctx.setLineDash([]);
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, x, y, drawW, drawH);
+
+    if (labels?.[idx]) {
+      ctx.fillStyle = '#4B5B51';
+      ctx.font = '600 32px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(labels[idx], cellX + cellW / 2, cellY + 38);
+    }
+    ctx.restore();
+  });
 
   return {
     dataUrl: canvas.toDataURL('image/jpeg', 0.94),

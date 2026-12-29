@@ -1,7 +1,7 @@
 import { BROWSER_POLYFILL_JS, installBrowserPolyfills } from './polyfills';
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
-import { PDFDocument, PDFPage, degrees } from 'pdf-lib';
+import { PDFDocument, PDFPage, StandardFonts, degrees, rgb } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { MarginOption, PageOrientation, PageSizeOption } from '../types';
@@ -255,6 +255,32 @@ export async function dataUrlToDpiJpegBlob(
   return new Blob([bytes as BlobPart], { type: 'image/jpeg' });
 }
 
+export interface SearchableOcrWord {
+  text: string;
+  /** Normalized 0..1 coordinates inside the page image */
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+export interface SearchableOcrPageLayer {
+  words: SearchableOcrWord[];
+  fullText?: string;
+}
+
+function toPdfWinAnsiSafe(input: string): string {
+  // Fold Vietnamese & non-WinAnsi glyphs cleanly so Helvetica StandardFont never throws
+  return input
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\x20-\x7E\xA0-\xFF]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export async function imagesToPdf(
   imageDataUrls: string[],
   options: {
@@ -264,6 +290,7 @@ export async function imagesToPdf(
     quality: number;
     dpi?: number; // 0 or undefined = keep original image resolution
     title?: string;
+    ocrLayers?: (SearchableOcrPageLayer | null)[];
   },
   onProgress?: (percent: number) => void
 ): Promise<Blob> {
@@ -274,6 +301,20 @@ export async function imagesToPdf(
   }
   pdfDoc.setProducer('PandaPDF');
   pdfDoc.setCreator('PandaPDF Studio');
+
+  const hasOcrLayers = Boolean(options.ocrLayers?.some((l) => l && l.words.length > 0));
+  const ocrFont = hasOcrLayers ? await pdfDoc.embedFont(StandardFonts.Helvetica) : null;
+  if (hasOcrLayers && options.ocrLayers) {
+    const combinedKeywords = options.ocrLayers
+      .map((l) => l?.fullText?.trim() || '')
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 1200);
+    if (combinedKeywords) {
+      pdfDoc.setSubject('Searchable PDF (OCR by PandaPDF)');
+      pdfDoc.setKeywords([combinedKeywords]);
+    }
+  }
 
   const margin = MARGINS[options.margin];
   const dpi = options.dpi && options.dpi > 0 ? options.dpi : 0;
@@ -343,13 +384,43 @@ export async function imagesToPdf(
     );
     const embedded = await pdfDoc.embedJpg(bytes);
     const page = pdfDoc.addPage([pageW, pageH]);
+    const drawX = (pageW - drawW) / 2;
+    const drawY = (pageH - drawH) / 2;
 
     page.drawImage(embedded, {
-      x: (pageW - drawW) / 2,
-      y: (pageH - drawH) / 2,
+      x: drawX,
+      y: drawY,
       width: drawW,
       height: drawH,
     });
+
+    // Embed invisible Searchable OCR text layer aligned directly on top of scanned words
+    const layer = options.ocrLayers?.[idx];
+    if (ocrFont && layer && layer.words.length > 0) {
+      for (const word of layer.words) {
+        const cleanWord = toPdfWinAnsiSafe(word.text);
+        if (!cleanWord) continue;
+        const boxW = Math.max(4, (word.x1 - word.x0) * drawW);
+        const boxH = Math.max(5, (word.y1 - word.y0) * drawH);
+        const fontSize = Math.max(4.5, Math.min(44, boxH * 0.84));
+        const tx = drawX + word.x0 * drawW;
+        const ty = drawY + drawH - word.y1 * drawH + boxH * 0.14;
+        if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(boxW)) continue;
+        try {
+          page.drawText(cleanWord, {
+            x: Math.max(0, Math.min(pageW - 4, tx)),
+            y: Math.max(0, Math.min(pageH - 4, ty)),
+            size: fontSize,
+            font: ocrFont,
+            color: rgb(0, 0, 0),
+            opacity: 0.001,
+          });
+        } catch {
+          // Skip any malformed glyph gracefully
+        }
+      }
+    }
+
     onProgress?.(Math.min(92, Math.round(10 + ((idx + 1) / total) * 82)));
   }
 
@@ -2859,4 +2930,508 @@ export function parsePageRangeExpression(expr: string, maxPages: number): number
     }
   }
   return result;
+}
+
+// ============================================================================
+// 6 NEW ADVANCED PDF TOOLS (Crop, N-up, PDF->Word .docx, Resize, Remove Blank, Flatten)
+// ============================================================================
+
+/**
+ * 1. Crop PDF Margins (Visual Crop Box) — Lossless vector cropping on all or chosen pages.
+ * `cropNorm` uses normalized visual coordinates (0..1 from top-left of displayed page).
+ */
+export async function cropPdfPages(
+  file: Blob,
+  cropNorm: { left: number; top: number; right: number; bottom: number },
+  scope: 'all' | number[] = 'all',
+  onProgress?: (percent: number) => void
+): Promise<Blob> {
+  onProgress?.(10);
+  const buf = await file.arrayBuffer();
+  const pdfDoc = await PDFDocument.load(buf, { ignoreEncryption: true });
+  const pages = pdfDoc.getPages();
+  const targetSet = scope === 'all' ? null : new Set(scope);
+
+  const normL = Math.max(0, Math.min(0.85, cropNorm.left));
+  const normR = Math.max(normL + 0.08, Math.min(1, cropNorm.right));
+  const normT = Math.max(0, Math.min(0.85, cropNorm.top));
+  const normB = Math.max(normT + 0.08, Math.min(1, cropNorm.bottom));
+
+  for (let i = 0; i < pages.length; i++) {
+    if (targetSet && !targetSet.has(i)) continue;
+    const page = pages[i];
+    const baseBox = page.getCropBox() || page.getMediaBox();
+    const rot = ((page.getRotation().angle % 360) + 360) % 360;
+
+    // Map visual (top-left origin) crop rectangle back into raw PDF user-space (bottom-left origin)
+    let x0 = baseBox.x + normL * baseBox.width;
+    let x1 = baseBox.x + normR * baseBox.width;
+    let y0 = baseBox.y + (1 - normB) * baseBox.height;
+    let y1 = baseBox.y + (1 - normT) * baseBox.height;
+
+    if (rot === 90) {
+      x0 = baseBox.x + normT * baseBox.width;
+      x1 = baseBox.x + normB * baseBox.width;
+      y0 = baseBox.y + normL * baseBox.height;
+      y1 = baseBox.y + normR * baseBox.height;
+    } else if (rot === 180) {
+      x0 = baseBox.x + (1 - normR) * baseBox.width;
+      x1 = baseBox.x + (1 - normL) * baseBox.width;
+      y0 = baseBox.y + normT * baseBox.height;
+      y1 = baseBox.y + normB * baseBox.height;
+    } else if (rot === 270) {
+      x0 = baseBox.x + (1 - normB) * baseBox.width;
+      x1 = baseBox.x + (1 - normT) * baseBox.width;
+      y0 = baseBox.y + (1 - normR) * baseBox.height;
+      y1 = baseBox.y + (1 - normL) * baseBox.height;
+    }
+
+    const w = Math.max(24, x1 - x0);
+    const h = Math.max(24, y1 - y0);
+    page.setCropBox(x0, y0, w, h);
+    page.setMediaBox(x0, y0, w, h);
+    onProgress?.(Math.min(92, Math.round(14 + ((i + 1) / Math.max(1, pages.length)) * 78)));
+  }
+
+  const outBytes = await pdfDoc.save({ useObjectStreams: true, addDefaultPage: false });
+  onProgress?.(100);
+  return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
+}
+
+/**
+ * 2. N-up PDF (2 / 4 / 6 pages per sheet) — Lossless vector imposition onto A4 / Letter sheets.
+ */
+export async function nupPdfPages(
+  file: Blob,
+  options: {
+    perSheet: 2 | 4 | 6;
+    orientation: 'portrait' | 'landscape';
+    drawBorders: boolean;
+    pageSize?: 'a4' | 'letter';
+  },
+  onProgress?: (percent: number) => void
+): Promise<Blob> {
+  onProgress?.(8);
+  const buf = await file.arrayBuffer();
+  const srcDoc = await PDFDocument.load(buf, { ignoreEncryption: true });
+  const outDoc = await PDFDocument.create();
+  outDoc.setProducer('PandaPDF');
+
+  const [baseW, baseH] = PAGE_DIMS[options.pageSize || 'a4'];
+  const sheetW = options.orientation === 'landscape' ? baseH : baseW;
+  const sheetH = options.orientation === 'landscape' ? baseW : baseH;
+
+  let cols = 1;
+  let rows = 2;
+  if (options.perSheet === 2) {
+    cols = options.orientation === 'landscape' ? 2 : 1;
+    rows = options.orientation === 'landscape' ? 1 : 2;
+  } else if (options.perSheet === 4) {
+    cols = 2;
+    rows = 2;
+  } else {
+    cols = options.orientation === 'landscape' ? 3 : 2;
+    rows = options.orientation === 'landscape' ? 2 : 3;
+  }
+
+  const margin = 18;
+  const gap = 12;
+  const cellW = (sheetW - margin * 2 - gap * (cols - 1)) / cols;
+  const cellH = (sheetH - margin * 2 - gap * (rows - 1)) / rows;
+
+  const srcPages = srcDoc.getPages();
+  const embeddedPages = await outDoc.embedPages(srcPages);
+  const totalSheets = Math.ceil(embeddedPages.length / options.perSheet);
+
+  for (let s = 0; s < totalSheets; s++) {
+    const outPage = outDoc.addPage([sheetW, sheetH]);
+    for (let slot = 0; slot < options.perSheet; slot++) {
+      const idx = s * options.perSheet + slot;
+      if (idx >= embeddedPages.length) break;
+      const emb = embeddedPages[idx];
+      const col = slot % cols;
+      const row = Math.floor(slot / cols);
+      const cellX = margin + col * (cellW + gap);
+      const cellY = sheetH - margin - (row + 1) * cellH - row * gap;
+
+      const scale = Math.min(cellW / Math.max(1, emb.width), cellH / Math.max(1, emb.height));
+      const drawW = emb.width * scale;
+      const drawH = emb.height * scale;
+      const drawX = cellX + (cellW - drawW) / 2;
+      const drawY = cellY + (cellH - drawH) / 2;
+
+      outPage.drawPage(emb, { x: drawX, y: drawY, width: drawW, height: drawH });
+      if (options.drawBorders) {
+        outPage.drawRectangle({
+          x: cellX,
+          y: cellY,
+          width: cellW,
+          height: cellH,
+          borderColor: rgb(0.75, 0.8, 0.77),
+          borderWidth: 0.75,
+        });
+      }
+    }
+    onProgress?.(Math.min(92, Math.round(16 + ((s + 1) / Math.max(1, totalSheets)) * 76)));
+  }
+
+  const outBytes = await outDoc.save({ useObjectStreams: true });
+  onProgress?.(100);
+  return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
+}
+
+function escapeXmlText(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * 3. PDF to Real Word (.docx OOXML) — Extracts structured text lines/headings from PDF
+ * with optional automatic OCR fallback for scanned image pages, then builds a genuine .docx archive.
+ */
+export async function convertPdfToDocx(
+  file: Blob,
+  options?: {
+    useOcrFallback?: boolean;
+    title?: string;
+    onStatus?: (msg: string) => void;
+  },
+  onProgress?: (percent: number) => void
+): Promise<{ blob: Blob; pageCount: number; ocrPagesUsed: number; totalChars: number }> {
+  onProgress?.(6);
+  const buf = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+  const pdf = await loadingTask.promise;
+  const pageCount = pdf.numPages;
+
+  type DocxPara = { text: string; isHeading?: boolean };
+  const pagesContent: DocxPara[][] = [];
+  let ocrPagesUsed = 0;
+  let totalChars = 0;
+  let ocrWorker: Awaited<ReturnType<typeof import('tesseract.js')['createWorker']>> | null = null;
+
+  try {
+    for (let p = 1; p <= pageCount; p++) {
+      options?.onStatus?.(`Đang trích xuất nội dung trang ${p}/${pageCount}...`);
+      const page = await pdf.getPage(p);
+      const tc = await page.getTextContent();
+
+      // Group PDF text items into visual lines sorted top-to-bottom, left-to-right
+      const lineMap = new Map<number, { x: number; text: string; size: number }[]>();
+      for (const item of tc.items as { str?: string; transform?: number[]; height?: number }[]) {
+        const s = (item.str || '').trim();
+        if (!s || !item.transform) continue;
+        const yBucket = Math.round(item.transform[5] / 5) * 5;
+        const x = item.transform[4];
+        const size = Math.abs(item.height || item.transform[0] || 11);
+        const list = lineMap.get(yBucket) || [];
+        list.push({ x, text: s, size });
+        lineMap.set(yBucket, list);
+      }
+
+      const sortedY = Array.from(lineMap.keys()).sort((a, b) => b - a);
+      const paras: DocxPara[] = [];
+      let pageCharCount = 0;
+
+      for (const yKey of sortedY) {
+        const parts = (lineMap.get(yKey) || []).sort((a, b) => a.x - b.x);
+        const lineText = parts.map((pt) => pt.text).join(' ').replace(/\s+/g, ' ').trim();
+        if (!lineText) continue;
+        const avgSize = parts.reduce((acc, pt) => acc + pt.size, 0) / Math.max(1, parts.length);
+        paras.push({ text: lineText, isHeading: avgSize >= 15.5 && lineText.length <= 120 });
+        pageCharCount += lineText.length;
+      }
+
+      // Automatic OCR fallback for scanned PDF pages with little/no embedded text
+      if (pageCharCount < 15 && options?.useOcrFallback) {
+        options?.onStatus?.(`Trang ${p} là trang ảnh scan — đang chạy OCR tiếng Việt...`);
+        const vp = page.getViewport({ scale: 2.0 });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(vp.width);
+        canvas.height = Math.round(vp.height);
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+          if (!ocrWorker) {
+            const { createWorker } = await import('tesseract.js');
+            ocrWorker = await createWorker('vie+eng');
+          }
+          const rec = await ocrWorker.recognize(canvas.toDataURL('image/jpeg', 0.9));
+          const ocrLines = (rec.data.text || '')
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          if (ocrLines.length > 0) {
+            paras.length = 0;
+            ocrLines.forEach((l) => {
+              paras.push({ text: l, isHeading: false });
+              pageCharCount += l.length;
+            });
+            ocrPagesUsed++;
+          }
+        }
+      }
+
+      totalChars += pageCharCount;
+      pagesContent.push(paras);
+      onProgress?.(Math.min(86, Math.round(10 + (p / Math.max(1, pageCount)) * 76)));
+    }
+  } finally {
+    if (ocrWorker) {
+      await ocrWorker.terminate().catch(() => {});
+    }
+    await loadingTask.destroy().catch(() => {});
+  }
+
+  options?.onStatus?.('Đang đóng gói tệp Word (.docx)...');
+  const bodyParts: string[] = [];
+  pagesContent.forEach((paras, pageIdx) => {
+    if (paras.length === 0) {
+      bodyParts.push('<w:p><w:r><w:t></w:t></w:r></w:p>');
+    } else {
+      paras.forEach((para) => {
+        const safe = escapeXmlText(para.text);
+        if (para.isHeading) {
+          bodyParts.push(
+            `<w:p><w:pPr><w:spacing w:before="180" w:after="100"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="28"/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/></w:rPr><w:t xml:space="preserve">${safe}</w:t></w:r></w:p>`
+          );
+        } else {
+          bodyParts.push(
+            `<w:p><w:pPr><w:spacing w:after="80" w:line="276" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:cs="Times New Roman"/></w:rPr><w:t xml:space="preserve">${safe}</w:t></w:r></w:p>`
+          );
+        }
+      });
+    }
+    if (pageIdx < pagesContent.length - 1) {
+      bodyParts.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>');
+    }
+  });
+
+  const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    ${bodyParts.join('\n    ')}
+    <w:sectPr>
+      <w:pgSz w:w="11906" w:h="16838"/>
+      <w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/>
+    </w:sectPr>
+  </w:body>
+</w:document>`;
+
+  const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+
+  const rootRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+  const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', contentTypesXml);
+  zip.file('_rels/.rels', rootRelsXml);
+  zip.file('word/document.xml', documentXml);
+  zip.file('word/_rels/document.xml.rels', docRelsXml);
+
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  onProgress?.(100);
+  return { blob, pageCount, ocrPagesUsed, totalChars };
+}
+
+/**
+ * 4. Resize / Normalize PDF Page Sizes — Rescales mixed pages (A3, photos, Letter)
+ * losslessly onto a uniform target paper size (A4 / A3 / A5 / Letter).
+ */
+export async function resizePdfPages(
+  file: Blob,
+  options: {
+    targetSize: 'a4' | 'a3' | 'a5' | 'letter';
+    orientation: 'portrait' | 'landscape' | 'auto';
+    mode: 'fit' | 'fill';
+  },
+  onProgress?: (percent: number) => void
+): Promise<Blob> {
+  onProgress?.(8);
+  const buf = await file.arrayBuffer();
+  const srcDoc = await PDFDocument.load(buf, { ignoreEncryption: true });
+  const outDoc = await PDFDocument.create();
+  outDoc.setProducer('PandaPDF');
+
+  const srcPages = srcDoc.getPages();
+  const embeddedPages = await outDoc.embedPages(srcPages);
+  const [baseW, baseH] = PAGE_DIMS[options.targetSize];
+
+  for (let i = 0; i < embeddedPages.length; i++) {
+    const emb = embeddedPages[i];
+    const isSrcLandscape = emb.width > emb.height * 1.04;
+    const useLandscape =
+      options.orientation === 'landscape' ||
+      (options.orientation === 'auto' && isSrcLandscape);
+
+    const outW = useLandscape ? baseH : baseW;
+    const outH = useLandscape ? baseW : baseH;
+    const page = outDoc.addPage([outW, outH]);
+
+    const scale =
+      options.mode === 'fill'
+        ? Math.max(outW / Math.max(1, emb.width), outH / Math.max(1, emb.height))
+        : Math.min(outW / Math.max(1, emb.width), outH / Math.max(1, emb.height));
+    const drawW = emb.width * scale;
+    const drawH = emb.height * scale;
+    page.drawPage(emb, {
+      x: (outW - drawW) / 2,
+      y: (outH - drawH) / 2,
+      width: drawW,
+      height: drawH,
+    });
+    onProgress?.(Math.min(92, Math.round(14 + ((i + 1) / Math.max(1, embeddedPages.length)) * 78)));
+  }
+
+  const outBytes = await outDoc.save({ useObjectStreams: true });
+  onProgress?.(100);
+  return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
+}
+
+export interface BlankPageAnalysisItem {
+  pageIndex: number; // 0-based
+  inkPercent: number; // % of non-white pixels inside the central 92% area
+  isBlank: boolean;
+  thumbnailDataUrl: string;
+}
+
+/**
+ * 5. Detect Blank / Low-Ink PDF Pages — Renders fast compact thumbnails to measure real
+ * dark-ink coverage (ignoring outer 4% scanner rim noise) and returns per-page analysis.
+ */
+export async function detectBlankPdfPages(
+  file: Blob,
+  inkThresholdPct = 0.45,
+  onProgress?: (percent: number) => void
+): Promise<BlankPageAnalysisItem[]> {
+  onProgress?.(6);
+  const buf = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+  const pdf = await loadingTask.promise;
+  const total = pdf.numPages;
+  const results: BlankPageAnalysisItem[] = [];
+
+  try {
+    for (let p = 1; p <= total; p++) {
+      const page = await pdf.getPage(p);
+      const baseVp = page.getViewport({ scale: 1 });
+      const scale = Math.min(0.45, 220 / Math.max(baseVp.width, baseVp.height, 1));
+      const vp = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(24, Math.round(vp.width));
+      canvas.height = Math.max(24, Math.round(vp.height));
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) continue;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+
+      const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const padX = Math.max(2, Math.round(canvas.width * 0.04));
+      const padY = Math.max(2, Math.round(canvas.height * 0.04));
+      let inkPixels = 0;
+      let sampleCount = 0;
+
+      for (let y = padY; y < canvas.height - padY; y++) {
+        const row = y * canvas.width;
+        for (let x = padX; x < canvas.width - padX; x++) {
+          const i = (row + x) * 4;
+          const luma = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+          if (luma < 228) inkPixels++;
+          sampleCount++;
+        }
+      }
+
+      const inkPercent = sampleCount > 0 ? (inkPixels / sampleCount) * 100 : 0;
+      results.push({
+        pageIndex: p - 1,
+        inkPercent: Math.round(inkPercent * 100) / 100,
+        isBlank: inkPercent <= inkThresholdPct,
+        thumbnailDataUrl: canvas.toDataURL('image/jpeg', 0.72),
+      });
+      onProgress?.(Math.min(96, Math.round(8 + (p / Math.max(1, total)) * 88)));
+    }
+  } finally {
+    await loadingTask.destroy().catch(() => {});
+  }
+  onProgress?.(100);
+  return results;
+}
+
+/**
+ * 6. Flatten PDF (Lock Annotations / Signatures / AcroForms) — Permanently bakes all
+ * interactive form fields, stamps, signatures, and annotations into crisp fixed pages.
+ */
+export async function flattenPdfPages(
+  file: Blob,
+  options: {
+    dpi: 150 | 200 | 300;
+    quality: number;
+  },
+  onProgress?: (percent: number) => void
+): Promise<Blob> {
+  onProgress?.(6);
+  const buf = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+  const pdf = await loadingTask.promise;
+  const total = pdf.numPages;
+
+  const outDoc = await PDFDocument.create();
+  outDoc.setProducer('PandaPDF (Flattened)');
+  outDoc.setCreator('PandaPDF Studio');
+
+  try {
+    const renderScale = options.dpi / 72;
+    for (let p = 1; p <= total; p++) {
+      const page = await pdf.getPage(p);
+      const baseVp = page.getViewport({ scale: 1 });
+      const cappedScale = Math.min(renderScale, 3200 / Math.max(baseVp.width, baseVp.height, 1));
+      const vp = page.getViewport({ scale: cappedScale });
+
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp, canvas }).promise;
+
+      const jpegUrl = canvas.toDataURL('image/jpeg', options.quality);
+      const res = await fetch(jpegUrl);
+      const jpegBytes = injectJpegDpiMetadata(new Uint8Array(await res.arrayBuffer()), options.dpi);
+      const emb = await outDoc.embedJpg(jpegBytes);
+      const outPage = outDoc.addPage([baseVp.width, baseVp.height]);
+      outPage.drawImage(emb, { x: 0, y: 0, width: baseVp.width, height: baseVp.height });
+
+      onProgress?.(Math.min(92, Math.round(10 + (p / Math.max(1, total)) * 82)));
+    }
+  } finally {
+    await loadingTask.destroy().catch(() => {});
+  }
+
+  const outBytes = await outDoc.save({ useObjectStreams: true });
+  onProgress?.(100);
+  return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
 }

@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { PDF_DPI_OPTIONS, getTargetPixelsForPage, imagesToPdf } from '../lib/pdfEngine';
+import { createWorker } from 'tesseract.js';
+import {
+  PDF_DPI_OPTIONS,
+  SearchableOcrPageLayer,
+  SearchableOcrWord,
+  getTargetPixelsForPage,
+  imagesToPdf,
+} from '../lib/pdfEngine';
 import {
   MarginOption,
   PageOrientation,
@@ -68,6 +75,9 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
   const [buildingPdf, setBuildingPdf] = useState(false);
   const [buildProgress, setBuildProgress] = useState(0);
   const [buildError, setBuildError] = useState<string | null>(null);
+  const [searchablePdf, setSearchablePdf] = useState(false);
+  const [ocrStatusNote, setOcrStatusNote] = useState<string>('');
+  const ocrCacheRef = useRef<Map<string, SearchableOcrPageLayer>>(new Map());
   const buildSeqRef = useRef(0);
   const docTitleRef = useRef(docTitle);
   docTitleRef.current = docTitle;
@@ -79,10 +89,96 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
     setBuildingPdf(true);
     setBuildProgress(10);
     setBuildError(null);
+    setOcrStatusNote('');
 
     const timer = window.setTimeout(async () => {
       try {
         const cleanName = (docTitleRef.current.trim() || 'Tai-lieu-PandaPDF').replace(/\.pdf$/i, '');
+        let ocrLayers: (SearchableOcrPageLayer | null)[] | undefined;
+
+        if (searchablePdf) {
+          ocrLayers = [];
+          const missingIndices: number[] = [];
+          pages.forEach((p, idx) => {
+            const cached = ocrCacheRef.current.get(p.processedDataUrl);
+            if (cached) {
+              ocrLayers![idx] = cached;
+            } else {
+              ocrLayers![idx] = null;
+              missingIndices.push(idx);
+            }
+          });
+
+          if (missingIndices.length > 0) {
+            if (seq === buildSeqRef.current) {
+              setOcrStatusNote(`Đang chạy OCR nhận diện lớp chữ (${missingIndices.length} trang)...`);
+            }
+            const worker = await createWorker('vie+eng');
+            try {
+              for (let mi = 0; mi < missingIndices.length; mi++) {
+                if (seq !== buildSeqRef.current) return;
+                const pIdx = missingIndices[mi];
+                const pageObj = pages[pIdx];
+                setOcrStatusNote(`OCR lớp chữ tìm kiếm: trang ${pIdx + 1}/${pages.length}...`);
+                const rec = await worker.recognize(pageObj.processedDataUrl);
+                const imgW = Math.max(1, pageObj.width || 1000);
+                const imgH = Math.max(1, pageObj.height || 1400);
+                const rawWords: SearchableOcrWord[] = [];
+                const blocks = (rec.data as { blocks?: { paragraphs?: { lines?: { words?: { text?: string; bbox?: { x0: number; y0: number; x1: number; y1: number } }[] }[] }[] }[] }).blocks || [];
+                for (const blk of blocks) {
+                  for (const para of blk.paragraphs || []) {
+                    for (const line of para.lines || []) {
+                      for (const w of line.words || []) {
+                        if (!w.text?.trim() || !w.bbox) continue;
+                        rawWords.push({
+                          text: w.text.trim(),
+                          x0: Math.max(0, Math.min(1, w.bbox.x0 / imgW)),
+                          y0: Math.max(0, Math.min(1, w.bbox.y0 / imgH)),
+                          x1: Math.max(0, Math.min(1, w.bbox.x1 / imgW)),
+                          y1: Math.max(0, Math.min(1, w.bbox.y1 / imgH)),
+                        });
+                      }
+                    }
+                  }
+                }
+                // Fallback if blocks weren't populated: place recognized lines smoothly down the page
+                if (rawWords.length === 0 && rec.data.text?.trim()) {
+                  const lines = rec.data.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                  const stepY = 0.86 / Math.max(1, lines.length);
+                  lines.forEach((lineTxt, li) => {
+                    rawWords.push({
+                      text: lineTxt,
+                      x0: 0.06,
+                      y0: 0.07 + li * stepY,
+                      x1: 0.94,
+                      y1: 0.07 + (li + 0.8) * stepY,
+                    });
+                  });
+                }
+                const layer: SearchableOcrPageLayer = {
+                  words: rawWords,
+                  fullText: rec.data.text?.trim() || '',
+                };
+                ocrCacheRef.current.set(pageObj.processedDataUrl, layer);
+                ocrLayers[pIdx] = layer;
+                if (seq === buildSeqRef.current) {
+                  setBuildProgress(12 + Math.round(((mi + 1) / missingIndices.length) * 48));
+                }
+              }
+            } finally {
+              await worker.terminate().catch(() => {});
+            }
+          }
+          if (seq === buildSeqRef.current) {
+            const totalWords = ocrLayers.reduce((s, l) => s + (l?.words.length || 0), 0);
+            setOcrStatusNote(
+              totalWords > 0
+                ? `Đã nhúng lớp chữ tìm kiếm (${totalWords} từ — hỗ trợ Ctrl+F & bôi đen)`
+                : 'Đã nhúng siêu dữ liệu OCR'
+            );
+          }
+        }
+
         const blob = await imagesToPdf(
           pages.map((p) => p.processedDataUrl),
           {
@@ -92,9 +188,12 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
             quality,
             dpi,
             title: cleanName,
+            ocrLayers,
           },
           (p) => {
-            if (seq === buildSeqRef.current) setBuildProgress(p);
+            if (seq === buildSeqRef.current) {
+              setBuildProgress(searchablePdf ? 60 + Math.round(p * 0.4) : p);
+            }
           }
         );
 
@@ -113,7 +212,7 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
     }, 140);
 
     return () => window.clearTimeout(timer);
-  }, [open, pages, pageSize, orientation, margin, quality, dpi]);
+  }, [open, pages, pageSize, orientation, margin, quality, dpi, searchablePdf]);
 
   if (!open) return null;
 
@@ -326,6 +425,39 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
               </div>
             </div>
           )}
+          {/* Searchable PDF (Invisible OCR text layer) */}
+          <div className="rounded-2xl bg-white/6 border border-white/12 p-3 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="block text-xs font-bold text-white">
+                  PDF tìm kiếm chữ (Searchable PDF)
+                </span>
+                <span className="block text-[10px] text-white/60 leading-snug">
+                  Nhúng lớp chữ OCR ẩn lên từng trang để Ctrl+F và copy chữ trực tiếp
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={searchablePdf}
+                onClick={() => setSearchablePdf((v) => !v)}
+                className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${
+                  searchablePdf ? 'bg-[#2F855A]' : 'bg-white/20'
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                    searchablePdf ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+            {searchablePdf && ocrStatusNote && (
+              <p className="text-[10px] font-semibold text-[#4ADE80] leading-snug">
+                {ocrStatusNote}
+              </p>
+            )}
+          </div>
         </div>
       )}
     />

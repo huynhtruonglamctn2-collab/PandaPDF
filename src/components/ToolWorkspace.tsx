@@ -21,6 +21,7 @@ import {
   Loader2,
   Lock,
   Move,
+  NotebookPen,
   PenTool,
   Plus,
   Redo2,
@@ -91,6 +92,7 @@ import {
   PdfEditorStudio,
   PdfRedactStudio,
 } from './AdvancedPdfStudios';
+import { NewPdfToolStudios } from './NewPdfToolStudios';
 import { NextToolMatrixModal } from './NextToolMatrixModal';
 import { PandaImage } from './PandaImage';
 import {
@@ -111,6 +113,7 @@ interface ToolWorkspaceProps {
   onSaveDocument: (doc: SavedDocument) => Promise<void>;
   onSaveSignature: (sig: SavedSignature) => void;
   onOpenToolWithDoc?: (toolId: ToolId, doc: SavedDocument) => void;
+  onSendToNote?: (payload: { title?: string; text?: string; imageDataUrl?: string }) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -167,6 +170,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   onSaveDocument,
   onSaveSignature,
   onOpenToolWithDoc,
+  onSendToNote,
   onNotify,
 }) => {
   const toolMeta = PDF24_TOOLS.find((t) => t.id === toolId)!;
@@ -318,7 +322,15 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     toolId === 'create-pdf' || toolId === 'converter' || toolId === 'webpage-to-pdf';
   const isCompareTool = toolId === 'compare';
   const isOcrTool = toolId === 'ocr';
-  const isFileDelegatedStudio = toolId === 'edit-pdf' || toolId === 'redact' || toolId === 'compare';
+  const isNewPdfStudioTool =
+    toolId === 'crop-pdf' ||
+    toolId === 'nup-pdf' ||
+    toolId === 'pdf-to-word' ||
+    toolId === 'resize-pdf' ||
+    toolId === 'remove-blank-pages' ||
+    toolId === 'flatten-pdf';
+  const isFileDelegatedStudio =
+    toolId === 'edit-pdf' || toolId === 'redact' || toolId === 'compare' || isNewPdfStudioTool;
 
   const isDelegatedStudio = isFileDelegatedStudio || isBuilderTool;
 
@@ -1934,6 +1946,23 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               mode={toolId}
               onResultPdf={(b, n, m) => finalizePdfOutput(b, n, m)}
               onChainNextTool={onOpenToolWithDoc ? handleStudioChainNextTool : undefined}
+              onNotify={onNotify}
+            />
+          )}
+
+          {isNewPdfStudioTool && (
+            <NewPdfToolStudios
+              toolId={toolId}
+              initialDoc={initialDoc}
+              onResultPdf={(b, n, m) => finalizePdfOutput(b, n, m)}
+              onChainNextTool={onOpenToolWithDoc ? handleStudioChainNextTool : undefined}
+              onOpenLibPicker={(slot) => {
+                setLibPickSlot(slot || 'a');
+                setShowLibPicker(true);
+              }}
+              pickedDocEvent={pickedDocEvent}
+              onHasFileChange={setStudioHasFile}
+              resetSeq={studioResetSeq}
               onNotify={onNotify}
             />
           )}
@@ -4318,7 +4347,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-bold text-[#1C2420]">Văn bản đã trích xuất</span>
                   {ocrText && (
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center flex-wrap gap-2">
                       <button
                         type="button"
                         onClick={() => {
@@ -4330,6 +4359,21 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         <Copy className="w-3.5 h-3.5" />
                         <span>Sao chép</span>
                       </button>
+                      {onSendToNote && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSendToNote({
+                              title: `OCR · ${singlePdf?.name?.replace(/\.pdf$/i, '') || 'Tài liệu'}`,
+                              text: ocrText,
+                            })
+                          }
+                          className="min-h-[38px] px-3 rounded-xl bg-amber-100 hover:bg-amber-200/80 text-amber-900 text-xs font-bold inline-flex items-center gap-1.5"
+                        >
+                          <NotebookPen className="w-3.5 h-3.5" />
+                          <span>Đưa vào Ghi chú</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {

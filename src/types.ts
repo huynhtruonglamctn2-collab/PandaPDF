@@ -1,4 +1,4 @@
-export type AppTab = 'tools' | 'reader' | 'scan' | 'library' | 'settings';
+export type AppTab = 'tools' | 'reader' | 'scan' | 'note' | 'library' | 'settings';
 
 export type ToolId =
   | 'scan'
@@ -26,7 +26,13 @@ export type ToolId =
   | 'compare'
   | 'optimize-web'
   | 'redact'
-  | 'create-pdf';
+  | 'create-pdf'
+  | 'crop-pdf'
+  | 'nup-pdf'
+  | 'pdf-to-word'
+  | 'resize-pdf'
+  | 'remove-blank-pages'
+  | 'flatten-pdf';
 
 export type ToolCategory = 'all' | 'favorites' | 'scan' | 'edit' | 'convert' | 'security';
 
@@ -39,10 +45,17 @@ export interface ToolDefinition {
   accentText: string;
 }
 
-export type ScanMode = 'document' | 'id-card' | 'receipt' | 'whiteboard';
+export type ScanMode =
+  | 'document'
+  | 'plastic-sleeve'
+  | 'book'
+  | 'id-card'
+  | 'receipt'
+  | 'whiteboard';
 
 export type FilterPreset =
   | 'whiten'
+  | 'anti-glare'
   | 'ink-layer'
   | 'stamp-sign'
   | 'flat-clean'
@@ -69,6 +82,11 @@ export interface CornerPoint {
   y: number; // normalized 0..1
 }
 
+export interface ScanEraseStroke {
+  points: CornerPoint[]; // normalized 0..1 coordinates on the final displayed page
+  radius: number; // normalized brush radius relative to min(width, height), e.g. 0.02..0.07
+}
+
 export interface ScanPage {
   id: string;
   originalDataUrl: string;
@@ -78,8 +96,10 @@ export interface ScanPage {
   inkLayer?: InkLayerOptions;
   brightness: number; // -40..40
   contrast: number; // -40..40
-  sharpness?: number; // 0..100 (default 50)
+  sharpness?: number; // 0..100 (default 60)
   rotation: number; // 0, 90, 180, 270
+  skewAngle?: number; // fine auto-deskew angle in degrees (-8..+8)
+  eraseStrokes?: ScanEraseStroke[]; // CamScanner-style Magic Eraser (finger/stain removal)
   width: number;
   height: number;
   label?: string;
@@ -134,4 +154,86 @@ export interface ScanDraft {
   idFrontUrl: string | null;
   idBackUrl: string | null;
   updatedAt: number;
+}
+
+// ============================================================================
+// CollaNote-Style Digital Notebook Types
+// ============================================================================
+
+export type NotePaperTemplate =
+  | 'blank'
+  | 'lined-narrow'
+  | 'lined-wide'
+  | 'lined-margin'
+  | 'grid'
+  | 'carreau' // Vietnamese 4-square student notebook (Ô ly tập VN)
+  | 'dot'
+  | 'cornell'
+  | 'todo';
+
+export type NoteToolKind = 'pen' | 'fountain' | 'highlighter' | 'eraser' | 'line' | 'rect' | 'circle' | 'arrow' | 'text' | 'select';
+
+export interface NoteStrokePoint {
+  x: number; // normalized 0..1 on A4 page (1000 x 1414 logical units)
+  y: number; // normalized 0..1
+  p?: number; // pointer pressure 0.1..1.0
+}
+
+export interface NoteStroke {
+  id: string;
+  kind: 'pen' | 'fountain' | 'highlighter' | 'line' | 'rect' | 'circle' | 'arrow';
+  color: string;
+  width: number; // logical stroke width in px on 1000px-wide page
+  opacity: number;
+  points: NoteStrokePoint[];
+}
+
+export interface NoteTextItem {
+  id: string;
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+  w: number; // normalized 0.12..0.96
+  text: string;
+  fontSize: number; // px on 1000px-wide page (e.g. 22..48)
+  color: string;
+  fontFamily?: 'sans' | 'serif' | 'handwriting' | 'mono';
+  bold?: boolean;
+}
+
+export interface NoteImageItem {
+  id: string;
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+  w: number; // normalized 0.1..0.94
+  h: number; // normalized 0.08..0.94
+  dataUrl: string;
+  label?: string;
+}
+
+export interface NotePage {
+  id: string;
+  template: NotePaperTemplate;
+  paperColor: string; // Hex color (e.g. '#FFFFFF', '#FCF8EE', '#1C2024')
+  lineOpacity: number; // 0.15..1.0
+  lineSpacing: number; // 0.75..1.4 multiplier
+  strokes: NoteStroke[];
+  texts: NoteTextItem[];
+  images: NoteImageItem[];
+}
+
+export interface NoteBook {
+  id: string;
+  title: string;
+  coverColor: string;
+  pages: NotePage[];
+  activePageIndex: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface IncomingNotePayload {
+  id: number;
+  title?: string;
+  text?: string;
+  imageDataUrl?: string;
 }

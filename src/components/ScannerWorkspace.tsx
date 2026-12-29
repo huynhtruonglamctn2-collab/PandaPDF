@@ -3,16 +3,19 @@ import JSZip from 'jszip';
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   BookmarkPlus,
   Camera,
   Check,
   ChevronLeft,
   ChevronRight,
   Clock,
+  Columns2,
   Copy,
   Crop,
   Download,
   Edit3,
+  Eraser,
   Eye,
   FileText,
   FileType,
@@ -26,9 +29,11 @@ import {
   Loader2,
   Maximize2,
   MoreHorizontal,
+  NotebookPen,
   Palette,
   Redo2,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ScanLine,
   ScanText,
@@ -50,12 +55,15 @@ import {
   DEFAULT_CORNERS,
   DEFAULT_INK_LAYER,
   combineIdCardOnA4,
+  combineImagesGridOnA4,
   detectDocumentCornersFromDataUrl,
   detectDocumentCornersFromSource,
+  detectMicroSkewAngle,
   generateFilterThumbnails,
   imageFileToNormalizedDataUrl,
   isImageFile,
   processScanPage,
+  splitBookSpreadPage,
 } from '../lib/imageProcessing';
 import { dataUrlToDpiJpegBlob, imagesToPdf } from '../lib/pdfEngine';
 import { PandaProgressBar, PandaProgressOverlay } from './PandaProgressBar';
@@ -82,6 +90,7 @@ import {
   PdfDpiOption,
   SavedDocument,
   ScanDraft,
+  ScanEraseStroke,
   ScanMode,
   ScanPage,
   ToolId,
@@ -96,12 +105,15 @@ interface ScannerWorkspaceProps {
   preferences: UserPreferences;
   onSaveDocument: (doc: SavedDocument) => Promise<void>;
   onOpenToolWithDoc: (tool: ToolId, doc: SavedDocument) => void;
+  onSendToNote?: (payload: { title?: string; text?: string; imageDataUrl?: string }) => void;
   onDraftCountChange?: (count: number) => void;
   onNotify: (msg: string) => void;
 }
 
 const SCAN_MODES: { id: ScanMode; label: string; hint: string }[] = [
-  { id: 'document', label: 'Tài liệu A3/A4', hint: 'Tự canh 4 góc, làm trắng nền & giữ rõ con dấu, chữ ký.' },
+  { id: 'document', label: 'Tài liệu A3/A4', hint: 'Tự canh 4 góc (kể cả giấy xếp chồng), làm trắng sâu & nét chữ.' },
+  { id: 'plastic-sleeve', label: 'Bìa bóng / Plastic', hint: 'Tự tắt flash, khử lóa phản xạ đèn trên túi nilon/ép plastic & cứu chữ bị bạc.' },
+  { id: 'book', label: 'Sách 2 trang', hint: 'Chụp 1 lần 2 trang mở liền, tự tách đôi thành 2 trang & xóa bóng gáy sách.' },
   { id: 'id-card', label: 'CCCD 2 mặt', hint: 'Chụp mặt trước & mặt sau, tự ghép chuẩn lên 1 trang A4.' },
   { id: 'receipt', label: 'Hóa đơn', hint: 'Tự làm trắng nền và tăng đậm chữ in nhiệt nhỏ.' },
   { id: 'whiteboard', label: 'Bảng trắng', hint: 'Nắn phẳng góc nghiêng và làm sáng sạch mặt bảng.' },
@@ -116,10 +128,11 @@ const FILTERS: {
   group: Exclude<FilterGroup, 'all'>;
 }[] = [
   { id: 'whiten', label: 'Tự làm trắng', desc: 'Xóa bóng mờ, trắng nền giấy, giữ rõ con dấu & chữ ký', group: 'color' },
+  { id: 'anti-glare', label: 'Khử chói bìa bóng', desc: 'Chuyên trị bìa bóng/ép plastic — trừ lóa phản xạ đèn & phục hồi chữ đen, dấu đỏ', group: 'color' },
+  { id: 'magic', label: 'Magic Color Pro', desc: 'Kiểu CamScanner — nền trắng tinh 255, chữ đen đậm, rực dấu đỏ & bút màu', group: 'color' },
   { id: 'ink-layer', label: 'Lớp xanh & đỏ', desc: 'Nhận diện & tách lớp chữ ký bút xanh, dấu đỏ trên nền trắng chữ đen sắc nét', group: 'color' },
   { id: 'stamp-sign', label: 'Rõ dấu & Chữ ký', desc: 'Giữ đủ màu tự nhiên & làm rực dấu đỏ, nét chữ ký bút xanh', group: 'color' },
   { id: 'flat-clean', label: 'Flat Phẳng sạch', desc: 'Kiểu vFlat — san phẳng sáng đều, trắng tinh như máy in', group: 'color' },
-  { id: 'magic', label: 'Magic Color', desc: 'Kiểu CamScanner — tăng đậm chữ, rực dấu đỏ & bút màu', group: 'color' },
   { id: 'vivid-doc', label: 'Màu tài liệu', desc: 'Rực rỡ, giữ chi tiết ảnh & biểu đồ màu sắc nét', group: 'color' },
   { id: 'lighten', label: 'Sáng nhẹ', desc: 'Cứu ảnh chụp thiếu sáng mềm mại, không gắt', group: 'color' },
   { id: 'warm-book', label: 'Sách dịu mắt', desc: 'Kiểu vFlat Book — nền giấy kem ấm chống chói khi đọc', group: 'color' },
@@ -208,6 +221,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   preferences,
   onSaveDocument,
   onOpenToolWithDoc,
+  onSendToNote,
   onDraftCountChange,
   onNotify,
 }) => {
@@ -245,10 +259,13 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const [cameraZoom, setCameraZoom] = useState(1);
   const [focusRing, setFocusRing] = useState<{ x: number; y: number; locked: boolean } | null>(null);
 
-  // Live CV Corner Tracking & Optical Sharpness state inside fullscreen camera
+  // Live CV Corner Tracking & Optical Sharpness / Glare Guard state inside fullscreen camera
   const [cornerDetected, setCornerDetected] = useState(false);
   const [steadyProgress, setSteadyProgress] = useState(0); // 0..100 for auto-capture lock
   const [focusSharp, setFocusSharp] = useState(true);
+  const [glareWarning, setGlareWarning] = useState(false);
+  const [retakePageIndex, setRetakePageIndex] = useState<number | null>(null);
+  const retakePageIdRef = useRef<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const videoContainerRef = useRef<HTMLDivElement | null>(null);
@@ -313,6 +330,12 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const [cropDragTarget, setCropDragTarget] = useState<CropDragTarget | null>(null);
   const cropBoxRef = useRef<HTMLDivElement | null>(null);
   const [compareOriginal, setCompareOriginal] = useState(false);
+  const [compareSplit, setCompareSplit] = useState(50); // 0..100 draggable CamScanner split compare
+  const [compareOriginalUrl, setCompareOriginalUrl] = useState<string | null>(null);
+  const [isErasing, setIsErasing] = useState(false);
+  const [eraseBrushSize, setEraseBrushSize] = useState<'sm' | 'md' | 'lg'>('md');
+  const [liveEraseStroke, setLiveEraseStroke] = useState<ScanEraseStroke | null>(null);
+  const eraserBoxRef = useRef<HTMLDivElement | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const [exportLabel, setExportLabel] = useState('Đang xuất tài liệu');
@@ -566,6 +589,42 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     await refreshNamedDrafts();
     onNotify('Đã xóa bản nháp đã lưu.');
   };
+
+  // Generate live 1:1 perspective-aligned original when Split-Screen Compare is active
+  useEffect(() => {
+    if (!compareOriginal || !activePage) {
+      setCompareOriginalUrl(null);
+      return;
+    }
+    let cancelled = false;
+    processScanPage({
+      originalDataUrl: activePage.originalDataUrl,
+      corners: activePage.corners,
+      filter: 'original',
+      brightness: 0,
+      contrast: 0,
+      sharpness: 0,
+      rotation: activePage.rotation,
+      skewAngle: activePage.skewAngle ?? 0,
+      maxDimension: 1400,
+    })
+      .then((res) => {
+        if (!cancelled) setCompareOriginalUrl(res.dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setCompareOriginalUrl(activePage.originalDataUrl);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    compareOriginal,
+    activePage?.id,
+    activePage?.originalDataUrl,
+    activePage?.corners,
+    activePage?.rotation,
+    activePage?.skewAngle,
+  ]);
 
   // Generate live real-document mini thumbnails for all 12 scan filters whenever page geometry changes
   const activePageGeomKey = activePage
@@ -914,6 +973,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const resolveFilterForMode = useCallback(
     (m: ScanMode): FilterPreset => {
       if (!autoWhiten) return 'original';
+      if (m === 'plastic-sleeve') return 'anti-glare';
+      if (m === 'book') return 'whiten';
       if (m === 'receipt') return 'bw-bold';
       if (m === 'id-card') return 'vivid-doc';
       if (m === 'whiteboard') return 'flat-clean';
@@ -921,6 +982,20 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     },
     [autoWhiten, preferences.defaultFilter]
   );
+
+  // Automatically turn off camera flash/torch in Plastic-Sleeve mode so mirror glare never blinds the sheet
+  useEffect(() => {
+    if (mode === 'plastic-sleeve' && torchOn && streamRef.current) {
+      const track = streamRef.current.getVideoTracks()[0];
+      if (track) {
+        track
+          .applyConstraints({ advanced: [{ torch: false } as MediaTrackConstraintSet] })
+          .catch(() => {});
+      }
+      setTorchOn(false);
+      onNotify('Chế độ Bìa bóng: đã tự tắt đèn flash để tránh chói gương trên nilon.');
+    }
+  }, [mode, torchOn, onNotify]);
 
   const addImageAsPage = useCallback(
     async (
@@ -938,7 +1013,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           corners = presetCorners;
           wasAutoCropped = true;
         } else if (autoCornerCrop) {
-          const detected = await detectDocumentCornersFromDataUrl(dataUrl);
+          const detected = await detectDocumentCornersFromDataUrl(dataUrl, {
+            plasticSleeve: mode === 'plastic-sleeve',
+          });
           if (detected.detected) {
             corners = detected.corners;
             wasAutoCropped = true;
@@ -1091,8 +1168,12 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       return;
     }
 
-    // Non-blocking multi-page capture: insert instant preview into temp draft memory immediately!
-    const pageId = `page_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    // Non-blocking multi-page capture OR single-page in-place retake
+    const retakingId = retakePageIdRef.current;
+    const isRetakingNow = Boolean(retakingId && pagesRef.current.some((p) => p.id === retakingId));
+    const pageId = isRetakingNow
+      ? retakingId!
+      : `page_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const filter = resolveFilterForMode(mode);
     const defaultSharpness = 60;
     const initialCorners: Quad = lockedCorners || FULL_FRAME_CORNERS;
@@ -1112,10 +1193,21 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       height: canvas.height,
     };
 
-    const nextIndex = pagesRef.current.length;
-    pagesRef.current = [...pagesRef.current, placeholderPage];
-    setPages((prev) => [...prev, placeholderPage]);
-    setActiveIndex(nextIndex);
+    if (isRetakingNow) {
+      retakePageIdRef.current = null;
+      setRetakePageIndex(null);
+      const replaceIdx = pagesRef.current.findIndex((p) => p.id === pageId);
+      const existingLabel = replaceIdx >= 0 ? pagesRef.current[replaceIdx].label : undefined;
+      const replaced = { ...placeholderPage, label: existingLabel };
+      pagesRef.current = pagesRef.current.map((p) => (p.id === pageId ? replaced : p));
+      setPages((prev) => prev.map((p) => (p.id === pageId ? replaced : p)));
+      if (replaceIdx >= 0) setActiveIndex(replaceIdx);
+    } else {
+      const nextIndex = pagesRef.current.length;
+      pagesRef.current = [...pagesRef.current, placeholderPage];
+      setPages((prev) => [...prev, placeholderPage]);
+      setActiveIndex(nextIndex);
+    }
     setPendingCaptureIds((prev) => [...prev, pageId]);
     setBadgeBump(true);
     if (badgeBumpTimerRef.current) window.clearTimeout(badgeBumpTimerRef.current);
@@ -1126,7 +1218,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
 
     const captureAutoCrop = autoCornerCrop;
     const captureMode = mode;
-    const shouldStopAfterSingle = !batchMode;
+    const shouldStopAfterSingle = !batchMode || isRetakingNow;
 
     // Run perspective warp & document whitening smoothly in background queue so shutter stays instant
     captureQueueRef.current = captureQueueRef.current
@@ -1134,13 +1226,64 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         let finalCorners: Quad = initialCorners;
         if (!lockedCorners && captureAutoCrop) {
           try {
-            const detected = await detectDocumentCornersFromDataUrl(dataUrl);
+            const detected = await detectDocumentCornersFromDataUrl(dataUrl, {
+              plasticSleeve: captureMode === 'plastic-sleeve',
+            });
             if (detected.detected) {
               finalCorners = detected.corners;
             }
           } catch {
             // Keep full frame if detection fails
           }
+        }
+
+        // Book 2-Page Spread Mode: auto-split 1 open book shot into 2 independent gutter-cleaned pages!
+        if (captureMode === 'book' && !isRetakingNow) {
+          const split = await splitBookSpreadPage({
+            originalDataUrl: dataUrl,
+            corners: finalCorners,
+            filter,
+            inkLayer: filter === 'ink-layer' ? { ...DEFAULT_INK_LAYER } : undefined,
+            brightness: 0,
+            contrast: 0,
+            sharpness: defaultSharpness,
+            rotation: 0,
+          });
+          const leftPage: ScanPage = {
+            id: pageId,
+            originalDataUrl: split.left.dataUrl,
+            processedDataUrl: split.left.dataUrl,
+            corners: FULL_FRAME_CORNERS,
+            filter,
+            brightness: 0,
+            contrast: 0,
+            sharpness: defaultSharpness,
+            rotation: 0,
+            width: split.left.width,
+            height: split.left.height,
+            label: 'Sách — Trang trái',
+          };
+          const rightPage: ScanPage = {
+            id: `page_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_r`,
+            originalDataUrl: split.right.dataUrl,
+            processedDataUrl: split.right.dataUrl,
+            corners: FULL_FRAME_CORNERS,
+            filter,
+            brightness: 0,
+            contrast: 0,
+            sharpness: defaultSharpness,
+            rotation: 0,
+            width: split.right.width,
+            height: split.right.height,
+            label: 'Sách — Trang phải',
+          };
+          const replaceWithSplit = (list: ScanPage[]) =>
+            list.flatMap((p) => (p.id === pageId ? [leftPage, rightPage] : [p]));
+          pagesRef.current = replaceWithSplit(pagesRef.current);
+          if (mountedRef.current) {
+            setPages((prev) => replaceWithSplit(prev));
+          }
+          return;
         }
 
         const processed = await processScanPage({
@@ -1203,8 +1346,11 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         setCompareOriginal(false);
         setZoomed(false);
         setStudioOpen(true);
-        setActiveDrawer('none');
-        setIsCropping(true);
+        setActiveDrawer(captureMode === 'book' || isRetakingNow ? 'filters' : 'none');
+        setIsCropping(captureMode !== 'book' && !isRetakingNow);
+        if (isRetakingNow) {
+          onNotify(`Đã chụp lại trang ${idx + 1} thành công!`);
+        }
       }
     }
   }, [
@@ -1224,6 +1370,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     if (!cameraOpen || !autoCornerCrop || quickReviewIndex !== null) {
       setCornerDetected(false);
       setSteadyProgress(0);
+      setGlareWarning(false);
       targetVideoCornersRef.current = null;
       smoothedCornersRef.current = null;
       renderedDisplayCornersRef.current = null;
@@ -1256,7 +1403,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       const box = videoContainerRef.current;
 
       if (video && box && video.readyState >= 2 && video.videoWidth > 0) {
-        // High-precision 220px Center-Outward detection (resolves paper-on-paper shadow creases cleanly)
+        // High-precision 220px Center-Outward detection (resolves paper-on-paper creases & ignores plastic glare!)
         const lockedPrev =
           cornerDetectedRef.current && smoothedCornersRef.current
             ? smoothedCornersRef.current
@@ -1264,9 +1411,11 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         const res = detectDocumentCornersFromSource(video, scratchCanvasRef.current!, {
           maxSide: 220,
           prevCorners: lockedPrev,
+          plasticSleeve: mode === 'plastic-sleeve',
         });
         const isSharpNow = (res.sharpness ?? 20) >= 12;
         setFocusSharp(isSharpNow);
+        setGlareWarning((res.glareRatio ?? 0) > 0.14);
 
         if (!res.detected) {
           missedFramesRef.current += 1;
@@ -1675,6 +1824,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         contrast: updated.contrast,
         sharpness: updated.sharpness ?? 60,
         rotation: updated.rotation,
+        skewAngle: updated.skewAngle ?? 0,
+        eraseStrokes: updated.eraseStrokes,
       });
       updated.processedDataUrl = processed.dataUrl;
       updated.width = processed.width;
@@ -1704,6 +1855,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           contrast: p.contrast,
           sharpness: p.sharpness ?? 60,
           rotation: p.rotation,
+          skewAngle: p.skewAngle ?? 0,
+          eraseStrokes: p.eraseStrokes,
         });
         updatedAll.push({
           ...p,
@@ -1720,6 +1873,128 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     } finally {
       setIsProcessing(false);
     }
+  };
+
+  const handleAutoDeskewPage = async () => {
+    if (!activePage) return;
+    setIsProcessing(true);
+    try {
+      // Measure skew on the un-deskewed warped page so repeated clicks stay accurate
+      const base =
+        activePage.skewAngle && Math.abs(activePage.skewAngle) >= 0.15
+          ? await processScanPage({
+              originalDataUrl: activePage.originalDataUrl,
+              corners: activePage.corners,
+              filter: activePage.filter,
+              inkLayer: activePage.inkLayer,
+              brightness: activePage.brightness,
+              contrast: activePage.contrast,
+              sharpness: activePage.sharpness ?? 60,
+              rotation: activePage.rotation,
+              skewAngle: 0,
+              maxDimension: 900,
+            })
+          : { dataUrl: activePage.processedDataUrl };
+      const res = await detectMicroSkewAngle(base.dataUrl);
+      if (Math.abs(res.angleDeg) < 0.25) {
+        onNotify('Các dòng chữ trên trang này đã thẳng hàng rồi!');
+      } else {
+        await updateActivePage({ skewAngle: res.angleDeg });
+        onNotify(`Đã tự động căn thẳng chữ (${res.angleDeg > 0 ? '+' : ''}${res.angleDeg}°)!`);
+      }
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleSplitActiveBookSpread = async () => {
+    if (!activePage) return;
+    pushScanHistory();
+    setIsProcessing(true);
+    setActiveDrawer('none');
+    try {
+      const split = await splitBookSpreadPage({
+        originalDataUrl: activePage.originalDataUrl,
+        corners: activePage.corners,
+        filter: activePage.filter,
+        inkLayer: activePage.inkLayer,
+        brightness: activePage.brightness,
+        contrast: activePage.contrast,
+        sharpness: activePage.sharpness ?? 60,
+        rotation: activePage.rotation,
+      });
+      const leftPage: ScanPage = {
+        ...activePage,
+        id: `${activePage.id}_L`,
+        originalDataUrl: split.left.dataUrl,
+        processedDataUrl: split.left.dataUrl,
+        corners: FULL_FRAME_CORNERS,
+        rotation: 0,
+        skewAngle: 0,
+        eraseStrokes: undefined,
+        width: split.left.width,
+        height: split.left.height,
+        label: 'Sách — Trang trái',
+      };
+      const rightPage: ScanPage = {
+        ...activePage,
+        id: `${activePage.id}_R_${Date.now()}`,
+        originalDataUrl: split.right.dataUrl,
+        processedDataUrl: split.right.dataUrl,
+        corners: FULL_FRAME_CORNERS,
+        rotation: 0,
+        skewAngle: 0,
+        eraseStrokes: undefined,
+        width: split.right.width,
+        height: split.right.height,
+        label: 'Sách — Trang phải',
+      };
+      setPages((prev) => [
+        ...prev.slice(0, activeIndex),
+        leftPage,
+        rightPage,
+        ...prev.slice(activeIndex + 1),
+      ]);
+      onNotify('Đã tách đôi sách thành 2 trang độc lập & xóa bóng gáy sách!');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const getBrushRadiusNorm = (size: 'sm' | 'md' | 'lg') =>
+    size === 'sm' ? 0.022 : size === 'lg' ? 0.065 : 0.04;
+
+  const handleErasePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isErasing || !eraserBoxRef.current) return;
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const rect = eraserBoxRef.current.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const pt: CornerPoint = {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    };
+    setLiveEraseStroke({ points: [pt], radius: getBrushRadiusNorm(eraseBrushSize) });
+  };
+
+  const handleErasePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!isErasing || !liveEraseStroke || !eraserBoxRef.current) return;
+    e.stopPropagation();
+    const rect = eraserBoxRef.current.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    const pt: CornerPoint = {
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
+    };
+    setLiveEraseStroke((prev) => (prev ? { ...prev, points: [...prev.points, pt] } : null));
+  };
+
+  const handleErasePointerUp = async () => {
+    if (!isErasing || !liveEraseStroke || !activePage) return;
+    const strokeToCommit = liveEraseStroke;
+    setLiveEraseStroke(null);
+    const nextStrokes = [...(activePage.eraseStrokes ?? []), strokeToCommit];
+    await updateActivePage({ eraseStrokes: nextStrokes });
   };
 
   const handleUpdateInkLayer = async (patch: Partial<InkLayerOptions>) => {
@@ -1745,6 +2020,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       setActiveIndex(idx);
     }
     setCompareOriginal(false);
+    setIsErasing(false);
     setZoomed(false);
     setActiveDrawer('none');
     cropHistory.reset(page.corners.map((c) => ({ ...c })) as Quad);
@@ -1759,7 +2035,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     if (!activePage) return;
     setIsProcessing(true);
     try {
-      const det = await detectDocumentCornersFromDataUrl(activePage.originalDataUrl);
+      const det = await detectDocumentCornersFromDataUrl(activePage.originalDataUrl, {
+        plasticSleeve: mode === 'plastic-sleeve' || activePage.filter === 'anti-glare',
+      });
       if (det.detected) {
         cropHistory.set(det.corners);
         onNotify('Đã tự động tìm thấy 4 góc trang giấy!');
@@ -1962,6 +2240,62 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     }
   };
 
+  const handleRetakeActivePage = () => {
+    if (!activePage) return;
+    retakePageIdRef.current = activePage.id;
+    setRetakePageIndex(activeIndex);
+    setActiveDrawer('none');
+    setIsCropping(false);
+    setIsErasing(false);
+    setCompareOriginal(false);
+    startCamera('environment', undefined, true);
+    onNotify(`Đang chụp lại Trang ${activeIndex + 1} — chụp 1 ảnh để thay thế.`);
+  };
+
+  const handleCombinePagesGridOnA4 = async (layout: '2up' | '4up') => {
+    if (pages.length < 2) {
+      onNotify('Cần ít nhất 2 trang đã quét để ghép lên 1 tờ A4.');
+      return;
+    }
+    const maxTake = layout === '4up' ? 4 : 2;
+    const startIdx = Math.min(activeIndex, Math.max(0, pages.length - Math.min(pages.length, maxTake)));
+    const selected = pages.slice(startIdx, startIdx + maxTake);
+    setIsProcessing(true);
+    setExportLabel(`Đang ghép ${selected.length} trang lên 1 tờ A4`);
+    setExportProgress(25);
+    try {
+      const combined = await combineImagesGridOnA4(
+        selected.map((p) => p.processedDataUrl),
+        layout,
+        selected.map((p, i) => p.label || `Trang ${startIdx + i + 1}`)
+      );
+      const newPage: ScanPage = {
+        id: `collage_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        originalDataUrl: combined.dataUrl,
+        processedDataUrl: combined.dataUrl,
+        corners: FULL_FRAME_CORNERS,
+        filter: 'original',
+        brightness: 0,
+        contrast: 0,
+        sharpness: 40,
+        rotation: 0,
+        width: combined.width,
+        height: combined.height,
+        label: `Ghép ${selected.length} ảnh / A4`,
+      };
+      setPages((prev) => [...prev, newPage]);
+      setActiveIndex(pages.length);
+      setActiveDrawer('none');
+      setExportProgress(100);
+      onNotify(`Đã ghép ${selected.length} trang lên 1 tờ A4 chuẩn 300 DPI!`);
+    } catch {
+      onNotify('Không thể ghép trang lên A4. Bạn hãy thử lại.');
+    } finally {
+      setIsProcessing(false);
+      setExportProgress(0);
+    }
+  };
+
   const switchReviewPage = useCallback(
     (nextIndex: number) => {
       const clamped = Math.max(0, Math.min(pages.length - 1, nextIndex));
@@ -2008,7 +2342,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   }, [studioOpen, cameraOpen, isCropping, showExportPreview, activeDrawer, pages.length, activeIndex, switchReviewPage]);
 
   const handleStageTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (zoomed || isCropping || pages.length <= 1 || e.touches.length !== 1) return;
+    if (zoomed || isCropping || isErasing || compareOriginal || pages.length <= 1 || e.touches.length !== 1) return;
     touchStartXRef.current = e.touches[0].clientX;
     touchStartYRef.current = e.touches[0].clientY;
     touchStartTimeRef.current = performance.now();
@@ -2393,24 +2727,58 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
               </>
             )}
 
+            {/* Book 2-Page Mode: Center Vertical Spine Guide Line */}
+            {mode === 'book' && (
+              <div className="pointer-events-none absolute inset-y-6 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center">
+                <span className="rounded-full bg-black/70 border border-[#2ED3A3]/60 px-2.5 py-0.5 text-[10px] font-bold text-[#2ED3A3] backdrop-blur-md whitespace-nowrap">
+                  Gáy sách
+                </span>
+                <div className="w-0 flex-1 border-l-2 border-dashed border-[#2ED3A3]/75 my-1" />
+              </div>
+            )}
+
             {/* Camera Shutter Flash Animation */}
             {shutterFlash && (
               <div className="pointer-events-none absolute inset-0 bg-white/75 transition-opacity duration-150" />
             )}
 
-            {/* Quiet Contextual Hint (only when helpful: CCCD side, blur warning, or auto-shutter lock) */}
-            {(mode === 'id-card' ||
+            {/* Quiet Contextual Hint (Retake, CCCD side, Smart Quality Guard glare/blur, Plastic Sleeve, Book, or auto-shutter) */}
+            {(retakePageIndex !== null ||
+              mode === 'id-card' ||
+              mode === 'plastic-sleeve' ||
+              mode === 'book' ||
+              glareWarning ||
               (autoCornerCrop && cornerDetected && !focusSharp) ||
               (autoShutter && steadyProgress > 0)) && (
               <div className="pointer-events-none absolute top-[max(4.25rem,calc(env(safe-area-inset-top)+3.5rem))] inset-x-0 flex justify-center px-4 z-10">
-                <div className="rounded-full bg-black/65 backdrop-blur-md px-3.5 py-1.5 text-[11px] font-semibold text-white text-center whitespace-nowrap max-w-[90vw] truncate">
-                  {mode === 'id-card'
+                <div
+                  className={`rounded-full backdrop-blur-md px-3.5 py-1.5 text-[11px] font-semibold text-center whitespace-nowrap max-w-[92vw] truncate ${
+                    retakePageIndex !== null
+                      ? 'bg-[#2F855A]/90 text-white border border-[#4ADE80]/50'
+                      : glareWarning && mode === 'plastic-sleeve'
+                      ? 'bg-amber-600/85 text-white border border-amber-300/40'
+                      : autoCornerCrop && cornerDetected && !focusSharp
+                      ? 'bg-amber-600/85 text-white border border-amber-300/40'
+                      : 'bg-black/65 text-white'
+                  }`}
+                >
+                  {retakePageIndex !== null
+                    ? `Đang chụp lại Trang ${retakePageIndex + 1} · Nhấn chụp để thay thế`
+                    : mode === 'id-card'
                     ? activeIdSide === 'front'
                       ? 'Đưa MẶT TRƯỚC CCCD vào giữa khung'
                       : 'Đưa MẶT SAU CCCD vào giữa khung'
                     : autoShutter && steadyProgress > 0
                     ? `Giữ yên để tự chụp (${steadyProgress}%)`
-                    : 'Đang lấy nét — chạm nhẹ vào trang giấy'}
+                    : glareWarning && mode === 'plastic-sleeve'
+                    ? 'Cảnh báo lóa đèn lớn — nghiêng nhẹ máy 10–15°'
+                    : autoCornerCrop && cornerDetected && !focusSharp
+                    ? 'Ảnh đang mờ — giữ chắc tay hoặc chạm lấy nét'
+                    : mode === 'plastic-sleeve'
+                    ? 'Bìa bóng · Tự tắt flash, nghiêng nhẹ máy 10° để giảm chói đèn'
+                    : glareWarning
+                    ? 'Vùng sáng chói cao — tránh nguồn đèn rọi trực tiếp'
+                    : 'Sách 2 trang · Căn gáy sách theo đường nét đứt, tự tách 2 trang'}
                 </div>
               </div>
             )}
@@ -3713,21 +4081,31 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                 }`}
               >
                 <div
+                  ref={eraserBoxRef}
+                  onPointerDown={isErasing ? handleErasePointerDown : undefined}
+                  onPointerMove={isErasing ? handleErasePointerMove : undefined}
+                  onPointerUp={isErasing ? handleErasePointerUp : undefined}
+                  onPointerCancel={isErasing ? handleErasePointerUp : undefined}
                   style={{
-                    transform: zoomed
-                      ? undefined
-                      : `translate3d(${(swipeOffsetX + pageTransitionOffset).toFixed(1)}px, 0, 0)`,
+                    transform:
+                      zoomed || isErasing
+                        ? undefined
+                        : `translate3d(${(swipeOffsetX + pageTransitionOffset).toFixed(1)}px, 0, 0)`,
                     opacity: pageTransitionOffset !== 0 ? 0.72 : 1,
                   }}
                   className={`relative flex flex-col items-center justify-center ${
                     zoomed ? '' : 'max-w-full max-h-full min-h-0'
-                  } ${isSwiping ? '' : 'transition-all duration-200 ease-out'}`}
+                  } ${isErasing ? 'touch-none cursor-crosshair select-none' : ''} ${
+                    isSwiping ? '' : 'transition-all duration-200 ease-out'
+                  }`}
                 >
                   <img
-                    src={compareOriginal ? activePage.originalDataUrl : activePage.processedDataUrl}
+                    src={activePage.processedDataUrl}
                     alt={`Trang quét ${activeIndex + 1}`}
                     draggable={false}
-                    onDoubleClick={() => setZoomed((z) => !z)}
+                    onDoubleClick={() => {
+                      if (!isErasing && !compareOriginal) setZoomed((z) => !z);
+                    }}
                     className={`bg-white shadow-2xl ${
                       zoomed
                         ? 'max-w-none w-[780px] sm:w-[960px] rounded-xs'
@@ -3735,8 +4113,86 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                     }`}
                   />
 
+                  {/* CamScanner-Style Interactive Split-Screen Before/After Comparison Slider */}
+                  {compareOriginal && !isErasing && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width > 1) {
+                          setCompareSplit(
+                            Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100))
+                          );
+                        }
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      }}
+                      onPointerMove={(e) => {
+                        if (e.buttons === 0 && e.pressure === 0) return;
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width > 1) {
+                          setCompareSplit(
+                            Math.max(4, Math.min(96, ((e.clientX - rect.left) / rect.width) * 100))
+                          );
+                        }
+                      }}
+                      className="absolute inset-0 z-15 overflow-hidden touch-none cursor-ew-resize select-none"
+                    >
+                      <img
+                        src={compareOriginalUrl || activePage.originalDataUrl}
+                        alt="Ảnh gốc"
+                        draggable={false}
+                        style={{ clipPath: `inset(0 ${(100 - compareSplit).toFixed(2)}% 0 0)` }}
+                        className="absolute inset-0 w-full h-full object-fill pointer-events-none"
+                      />
+                      <div
+                        style={{ left: `${compareSplit}%` }}
+                        className="pointer-events-none absolute inset-y-0 -translate-x-1/2 w-[2.5px] bg-[#4ADE80] shadow-[0_0_8px_rgba(0,0,0,0.85)]"
+                      >
+                        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-[#1C2420]/90 border-2 border-[#4ADE80] text-white flex items-center justify-center shadow-lg">
+                          <Columns2 className="w-4 h-4 text-[#4ADE80]" />
+                        </div>
+                      </div>
+                      <div className="pointer-events-none absolute top-2 left-2 rounded-full bg-black/75 px-2.5 py-0.5 text-[10px] font-bold text-white border border-white/15 backdrop-blur-md">
+                        Ảnh gốc
+                      </div>
+                      <div className="pointer-events-none absolute top-2 right-2 rounded-full bg-[#19A974]/90 px-2.5 py-0.5 text-[10px] font-bold text-white border border-white/20 backdrop-blur-md">
+                        Sau scan
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Live Magic Eraser Brush Preview SVG Overlay */}
+                  {isErasing && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="pointer-events-none absolute inset-0 w-full h-full z-15"
+                    >
+                      {liveEraseStroke && liveEraseStroke.points.length > 0 && (
+                        <polyline
+                          points={liveEraseStroke.points
+                            .map((pt) => `${(pt.x * 100).toFixed(2)},${(pt.y * 100).toFixed(2)}`)
+                            .join(' ')}
+                          fill="none"
+                          stroke="rgba(74, 222, 128, 0.55)"
+                          strokeWidth={(liveEraseStroke.radius * 200).toFixed(2)}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      )}
+                    </svg>
+                  )}
+
+                  {isErasing && (
+                    <div className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 z-20 rounded-full bg-black/75 border border-[#4ADE80]/50 px-3 py-1 text-[10px] font-bold text-[#4ADE80] backdrop-blur-md whitespace-nowrap">
+                      Quẹt lên ngón tay, lỗ đục còng hoặc vết bẩn để xóa
+                    </div>
+                  )}
+
                   {/* Minimalist Semi-Transparent Page Badge on Top-Right Corner of the Image */}
-                  {pages.length > 1 && !zoomed && (
+                  {pages.length > 1 && !zoomed && !compareOriginal && !isErasing && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -3748,12 +4204,6 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                     >
                       {activeIndex + 1} / {pages.length}
                     </button>
-                  )}
-
-                  {compareOriginal && (
-                    <div className="pointer-events-none absolute top-2 left-2 rounded-full bg-black/70 px-2.5 py-0.5 text-[10px] font-bold text-white border border-white/15 backdrop-blur-md">
-                      Ảnh gốc
-                    </div>
                   )}
                 </div>
 
@@ -3768,19 +4218,34 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
               </div>
             )}
 
-            {/* Floating vFlat-Style OCR Pill right above Bottom Dock */}
-            {!isCropping && activeDrawer === 'none' && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleRunOcrOnActivePage();
-                }}
-                className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 min-h-[40px] px-4 rounded-full bg-[#242927]/92 hover:bg-[#2F3633] border border-white/15 backdrop-blur-md text-xs font-semibold text-white inline-flex items-center gap-2 shadow-lg whitespace-nowrap"
-              >
-                <ScanText className="w-4 h-4 text-[#4ADE80]" />
-                <span>Chạy nhận dạng văn bản</span>
-              </button>
+            {/* Floating Quick Action Pills right above Bottom Dock (OCR + Magic Eraser) */}
+            {!isCropping && !isErasing && activeDrawer === 'none' && (
+              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCompareOriginal(false);
+                    setZoomed(false);
+                    setIsErasing(true);
+                  }}
+                  className="min-h-[40px] px-3.5 rounded-full bg-[#242927]/92 hover:bg-[#2F3633] border border-white/15 backdrop-blur-md text-xs font-semibold text-white inline-flex items-center gap-1.5 shadow-lg whitespace-nowrap"
+                >
+                  <Eraser className="w-3.5 h-3.5 text-[#4ADE80]" />
+                  <span>Tẩy vết bẩn</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleRunOcrOnActivePage();
+                  }}
+                  className="min-h-[40px] px-3.5 rounded-full bg-[#242927]/92 hover:bg-[#2F3633] border border-white/15 backdrop-blur-md text-xs font-semibold text-white inline-flex items-center gap-1.5 shadow-lg whitespace-nowrap"
+                >
+                  <ScanText className="w-3.5 h-3.5 text-[#4ADE80]" />
+                  <span>Nhận dạng chữ</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -4093,6 +4558,29 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                 <div className="grid grid-cols-4 sm:grid-cols-5 gap-y-4 gap-x-2">
                   {[
                     {
+                      label: 'Tẩy vết bẩn',
+                      icon: Eraser,
+                      action: () => {
+                        setCompareOriginal(false);
+                        setZoomed(false);
+                        setActiveDrawer('none');
+                        setIsErasing(true);
+                      },
+                    },
+                    {
+                      label: 'Tách sách 2 trang',
+                      icon: BookOpen,
+                      action: handleSplitActiveBookSpread,
+                    },
+                    {
+                      label: 'Căn thẳng chữ',
+                      icon: RotateCcw,
+                      action: () => {
+                        setActiveDrawer('none');
+                        handleAutoDeskewPage();
+                      },
+                    },
+                    {
                       label: 'Xoay 90°',
                       icon: RotateCw,
                       action: () => {
@@ -4106,9 +4594,11 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       action: () => setActiveDrawer('adjust'),
                     },
                     {
-                      label: compareOriginal ? 'Xem bản scan' : 'So sánh gốc',
+                      label: compareOriginal ? 'Tắt so sánh' : 'So sánh trượt',
                       icon: Eye,
                       action: () => {
+                        setIsErasing(false);
+                        setCompareSplit(50);
                         setCompareOriginal((v) => !v);
                         setActiveDrawer('none');
                       },
@@ -4121,6 +4611,35 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                         setActiveDrawer('none');
                       },
                     },
+                    {
+                      label: 'Chụp lại trang',
+                      icon: RefreshCw,
+                      action: handleRetakeActivePage,
+                    },
+                    ...(pages.length >= 2
+                      ? [
+                          {
+                            label: pages.length >= 4 ? 'Ghép 4 lên A4' : 'Ghép 2 lên A4',
+                            icon: LayoutGrid,
+                            action: () => handleCombinePagesGridOnA4(pages.length >= 4 ? '4up' : '2up'),
+                          },
+                        ]
+                      : []),
+                    ...(onSendToNote
+                      ? [
+                          {
+                            label: 'Đưa vào Ghi chú',
+                            icon: NotebookPen,
+                            action: () => {
+                              setActiveDrawer('none');
+                              onSendToNote({
+                                title: `${docTitle || 'Tài liệu scan'} - Trang ${activeIndex + 1}`,
+                                imageDataUrl: activePage.processedDataUrl,
+                              });
+                            },
+                          },
+                        ]
+                      : []),
                     {
                       label: 'Quét thêm',
                       icon: Camera,
@@ -4231,7 +4750,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => updateActivePage({ brightness: 0, contrast: 0, sharpness: 60 })}
+                      onClick={() =>
+                        updateActivePage({ brightness: 0, contrast: 0, sharpness: 60, skewAngle: 0 })
+                      }
                       className="text-xs font-semibold text-[#4ADE80] hover:underline"
                     >
                       Đặt lại
@@ -4288,6 +4809,34 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                     className="w-full accent-[#4ADE80]"
                   />
                 </label>
+                <div className="space-y-1.5 pt-1 border-t border-white/10">
+                  <div className="flex items-center justify-between text-xs text-white/75">
+                    <span>Căn nghiêng dòng chữ</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono tabular-nums">
+                        {(activePage.skewAngle ?? 0) > 0 ? '+' : ''}
+                        {(activePage.skewAngle ?? 0).toFixed(2)}°
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleAutoDeskewPage}
+                        disabled={isProcessing}
+                        className="px-2 py-0.5 rounded-lg bg-[#2F855A]/25 text-[#4ADE80] hover:bg-[#2F855A]/40 text-[11px] font-bold"
+                      >
+                        Tự căn thẳng
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={-8}
+                    max={8}
+                    step={0.25}
+                    value={activePage.skewAngle ?? 0}
+                    onChange={(e) => updateActivePage({ skewAngle: Number(e.target.value) })}
+                    className="w-full accent-[#4ADE80]"
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -4322,6 +4871,24 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       <span>Đẩy xuống</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </button>
+                    <button
+                      type="button"
+                      onClick={handleRetakeActivePage}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-[#2F855A]/25 text-[#4ADE80] hover:bg-[#2F855A]/35 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Chụp lại</span>
+                    </button>
+                    {pages.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => handleCombinePagesGridOnA4(pages.length >= 4 ? '4up' : '2up')}
+                        className="min-h-[34px] px-2.5 rounded-lg bg-white/10 hover:bg-white/18 text-white text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <LayoutGrid className="w-3.5 h-3.5 text-[#4ADE80]" />
+                        <span>{pages.length >= 4 ? 'Ghép 4/A4' : 'Ghép 2/A4'}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={deleteCurrentPage}
@@ -4465,7 +5032,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       rows={6}
                       className="w-full flex-1 rounded-xl bg-[#121514] border border-white/15 p-3 text-xs sm:text-sm text-white/95 leading-relaxed focus:outline-none focus:border-[#4ADE80]"
                     />
-                    <div className="grid grid-cols-2 gap-2 shrink-0">
+                    <div className={`grid gap-2 shrink-0 ${onSendToNote ? 'grid-cols-3' : 'grid-cols-2'}`}>
                       <button
                         type="button"
                         onClick={() => {
@@ -4475,8 +5042,24 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                         className="min-h-[42px] rounded-xl bg-[#2F855A] text-white text-xs font-bold hover:bg-[#246A47] inline-flex items-center justify-center gap-1.5"
                       >
                         <Copy className="w-4 h-4" />
-                        <span>Sao chép tất cả</span>
+                        <span>Sao chép</span>
                       </button>
+                      {onSendToNote && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveDrawer('none');
+                            onSendToNote({
+                              title: `OCR · ${docTitle || 'Tài liệu scan'} (Trang ${activeIndex + 1})`,
+                              text: ocrText,
+                            });
+                          }}
+                          className="min-h-[42px] rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/30 text-xs font-bold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <NotebookPen className="w-4 h-4" />
+                          <span>Đưa vào Note</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -4534,6 +5117,51 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                     <span>{pages.length > 1 ? 'Xong · Lọc màu' : 'Áp dụng'}</span>
                   </button>
                 </div>
+              </div>
+            ) : isErasing ? (
+              <div className="max-w-2xl mx-auto h-[68px] px-2.5 sm:px-4 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-white/65 hidden sm:inline mr-1">
+                    Cỡ cọ tẩy:
+                  </span>
+                  {(
+                    [
+                      { id: 'sm', label: 'Nhỏ' },
+                      { id: 'md', label: 'Vừa' },
+                      { id: 'lg', label: 'Lớn' },
+                    ] as const
+                  ).map((sz) => (
+                    <button
+                      key={sz.id}
+                      type="button"
+                      onClick={() => setEraseBrushSize(sz.id)}
+                      className={`min-h-[38px] px-2.5 sm:px-3 rounded-xl text-xs font-bold transition-colors ${
+                        eraseBrushSize === sz.id
+                          ? 'bg-[#2F855A] text-white'
+                          : 'bg-white/10 text-white/80 hover:bg-white/18'
+                      }`}
+                    >
+                      {sz.label}
+                    </button>
+                  ))}
+                  {(activePage.eraseStrokes?.length ?? 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => updateActivePage({ eraseStrokes: [] })}
+                      className="min-h-[38px] px-2.5 rounded-xl bg-red-500/20 hover:bg-red-500/30 text-[#FCA5A5] text-xs font-semibold whitespace-nowrap"
+                    >
+                      Xóa hết tẩy
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsErasing(false)}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#2F855A] hover:bg-[#246A47] text-xs font-bold text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>Xong</span>
+                </button>
               </div>
             ) : (
               <div className="max-w-2xl mx-auto h-[68px] grid grid-cols-5 items-center px-1 sm:px-4">
