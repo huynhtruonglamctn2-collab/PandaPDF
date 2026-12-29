@@ -1,0 +1,6 @@
+{
+  "name": "PandaPDF24",
+  "description": "Ứng dụng điện thoại quét tài liệu và bộ công cụ xử lý PDF toàn diện phong cách gấu trúc dễ thương, lấy cảm hứng từ PDF24 Tools.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

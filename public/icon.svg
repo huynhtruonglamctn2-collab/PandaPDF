@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#2F855A"/>
+  <!-- Cute Panda Ears -->
+  <circle cx="156" cy="168" r="46" fill="#1C2420"/>
+  <circle cx="356" cy="168" r="46" fill="#1C2420"/>
+  <!-- Cute Bamboo Leaf Sprout -->
+  <path d="M256 126C256 102 276 80 302 78C302 104 282 126 256 126Z" fill="#A7F3D0" stroke="#1C2420" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M256 130C256 106 238 88 214 86C214 110 232 130 256 130Z" fill="#6EE7B7" stroke="#1C2420" stroke-width="10" stroke-linejoin="round"/>
+  <!-- Panda Head -->
+  <ellipse cx="256" cy="272" rx="140" ry="122" fill="#FFFFFF" stroke="#1C2420" stroke-width="14"/>
+  <!-- Eye Patches -->
+  <ellipse cx="198" cy="264" rx="34" ry="40" transform="rotate(-14 198 264)" fill="#1C2420"/>
+  <ellipse cx="314" cy="264" rx="34" ry="40" transform="rotate(14 314 264)" fill="#1C2420"/>
+  <!-- Happy Eyes -->
+  <circle cx="202" cy="256" r="10" fill="#FFFFFF"/>
+  <circle cx="310" cy="256" r="10" fill="#FFFFFF"/>
+  <!-- Soft Cheek Blush -->
+  <ellipse cx="154" cy="306" rx="18" ry="11" fill="#F8D3CC"/>
+  <ellipse cx="358" cy="306" rx="18" ry="11" fill="#F8D3CC"/>
+  <!-- Nose & Smile -->
+  <ellipse cx="256" cy="296" rx="16" ry="11" fill="#1C2420"/>
+  <path d="M236 318C242 329 252 331 256 322C260 331 270 329 276 318" stroke="#1C2420" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Mini Folded PDF Corner -->
+  <path d="M332 344H394V414H332V344Z" fill="#FFFFFF" stroke="#1C2420" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M372 344V366H394" fill="#E6F4EC" stroke="#1C2420" stroke-width="8" stroke-linejoin="round"/>
+</svg>
