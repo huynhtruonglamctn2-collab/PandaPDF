@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen, Camera, FolderOpen, LayoutGrid, LogOut, Settings } from 'lucide-react';
 import { LibraryView } from './components/LibraryView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PandaImage } from './components/PandaImage';
 import { PdfBookReader } from './components/PdfBookReader';
 import { ScannerWorkspace } from './components/ScannerWorkspace';
 import { SettingsView } from './components/SettingsView';
@@ -414,7 +415,7 @@ export default function App() {
             className="font-display text-lg sm:text-xl font-extrabold tracking-tight text-[#1C2420] whitespace-nowrap shrink-0 flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F855A] rounded-lg"
           >
             <span className="w-8 h-8 rounded-full overflow-hidden bg-white shrink-0 flex items-center justify-center">
-              <img
+              <PandaImage
                 src={PANDA_ASSETS.icon}
                 alt="PandaPDF"
                 className="w-full h-full object-cover scale-[1.18]"

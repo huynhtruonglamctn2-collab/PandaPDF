@@ -17,6 +17,20 @@ import './index.css';
   }
 })();
 
+// Clean up any stale dev-mode Service Worker so Vite dev assets are never intercepted
+if (import.meta.env.DEV && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  navigator.serviceWorker
+    .getRegistrations()
+    .then((regs) => {
+      regs.forEach((reg) => {
+        if (reg.active?.scriptURL.includes('dev-sw.js') || reg.installing?.scriptURL.includes('dev-sw.js')) {
+          reg.unregister().catch(() => {});
+        }
+      });
+    })
+    .catch(() => {});
+}
+
 // Lock browser pull-to-refresh & overscroll reload on installed mobile PWA (Android Chrome / iOS Safari)
 (function installNativePullToRefreshLock() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;

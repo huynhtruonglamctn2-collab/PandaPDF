@@ -1,11 +1,11 @@
 import { ToolCategory, ToolDefinition } from '../types';
 
 export const PANDA_ASSETS = {
-  hero: '/src/assets/images/panda_mascot_hero_1797773962365.jpg',
-  scanner: '/src/assets/images/panda_scanner_helper_1797773964903.jpg',
-  icon: '/assets/aistudio/Gemini_Generated_Image_8f3d8acdbdd1cef8_9ea0e606.png',
-  welcome: '/assets/aistudio/Gemini_Generated_Image_8d0208c49b9f3b5b_ed9d734f.png',
-  celebration: '/src/assets/images/panda_done_celebration_1797773965327.jpg',
+  hero: import.meta.env.BASE_URL + 'src/assets/images/panda_mascot_hero_1797773962365.jpg',
+  scanner: import.meta.env.BASE_URL + 'src/assets/images/panda_scanner_helper_1797773964903.jpg',
+  icon: import.meta.env.BASE_URL + 'pwa-maskable-512x512.png',
+  welcome: import.meta.env.BASE_URL + 'welcome-panda-opt.jpg',
+  celebration: import.meta.env.BASE_URL + 'src/assets/images/panda_done_celebration_1797773965327.jpg',
 } as const;
 
 export const PDF24_TOOLS: ToolDefinition[] = [

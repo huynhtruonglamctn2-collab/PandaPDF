@@ -13,6 +13,7 @@ import {
   Eye,
   EyeOff,
   FilePlus2,
+  FileText,
   FolderOpen,
   ImagePlus,
   Layers,
@@ -25,6 +26,8 @@ import {
   Redo2,
   RotateCcw,
   RotateCw,
+  Save,
+  Scissors,
   Share2,
   Trash2,
   Undo2,
@@ -44,10 +47,14 @@ import {
 import {
   PDF_DPI_OPTIONS,
   SignaturePlacement,
+  SplitPageGroup,
+  SplitPdfOutputFile,
   addPageNumbersPdf,
-  compressPdf,
+  buildCutPointGroups,
+  buildFixedChunkGroups,
+  compressPdfSmart,
   extractImagesFromPdf,
-  extractPagesAsSeparateZip,
+  formatPageIndicesLabel,
   getPdfPageCount,
   getTargetPixelsForPage,
   imagesToPdf,
@@ -55,12 +62,14 @@ import {
   organizePdf,
   overlayPdfs,
   parsePageRangeExpression,
+  parseSplitRangeGroups,
   pdfToImages,
   protectPdfWithPassword,
   renderPdfPage,
-  renderPdfThumbnails,
+  renderPdfThumbnailRange,
   signPdf,
   splitPdf,
+  splitPdfIntoMultipleFiles,
   unlockPdfWithPassword,
   watermarkPdf,
 } from '../lib/pdfEngine';
@@ -136,6 +145,17 @@ const LIVE_PREVIEW_TOOL_IDS = new Set<ToolId>([
   'protect',
 ]);
 
+const THUMB_PAGE_SIZE = 48;
+
+const SPLIT_GROUP_STYLES = [
+  { border: 'border-[#2F855A]', bg: 'bg-[#E6F4EC]', badge: 'bg-[#2F855A] text-white' },
+  { border: 'border-[#2563EB]', bg: 'bg-[#EFF6FF]', badge: 'bg-[#2563EB] text-white' },
+  { border: 'border-[#D97706]', bg: 'bg-[#FFFBEB]', badge: 'bg-[#D97706] text-white' },
+  { border: 'border-[#E11D48]', bg: 'bg-[#FFF1F2]', badge: 'bg-[#E11D48] text-white' },
+  { border: 'border-[#7C3AED]', bg: 'bg-[#F5F3FF]', badge: 'bg-[#7C3AED] text-white' },
+  { border: 'border-[#0D9488]', bg: 'bg-[#F0FDFA]', badge: 'bg-[#0D9488] text-white' },
+] as const;
+
 export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   toolId,
   initialDoc,
@@ -159,7 +179,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const imageItemsHistory = useHistoryState<{ id: string; name: string; dataUrl: string }[]>([], 50);
   const imageItems = imageItemsHistory.state;
   const setImageItems = imageItemsHistory.set;
-  const [thumbs, setThumbs] = useState<{ pageNumber: number; dataUrl: string }[]>([]);
+  const [thumbMap, setThumbMap] = useState<Record<number, string>>({});
+  const [thumbPageIndex, setThumbPageIndex] = useState(0);
+  const [loadingThumbSlice, setLoadingThumbSlice] = useState(false);
   const orgPagesHistory = useHistoryState<OrgPageItem[]>([], 50);
   const orgPages = orgPagesHistory.state;
   const setOrgPages = orgPagesHistory.set;
@@ -181,6 +203,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [resultMeta, setResultMeta] = useState('');
   const [lastSavedDoc, setLastSavedDoc] = useState<SavedDocument | null>(null);
   const [exportedImages, setExportedImages] = useState<{ pageNumber: number; dataUrl: string; blob: Blob; label?: string }[]>([]);
+  const [exportedPdfs, setExportedPdfs] = useState<SplitPdfOutputFile[]>([]);
+  const [savingAllSplitPdfs, setSavingAllSplitPdfs] = useState(false);
   const [exportedZip, setExportedZip] = useState<Blob | null>(null);
   const [livePageNum, setLivePageNum] = useState(1);
   const [livePagePreview, setLivePagePreview] = useState<string | null>(null);
@@ -195,13 +219,18 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   } | null>(null);
   const [customExportName, setCustomExportName] = useState('');
   const loadSeqRef = useRef(0);
+  const thumbReqRef = useRef(0);
 
   // Split / Extract / Delete state
   const [selectedPages, setSelectedPages] = useState<number[]>([]);
   const [rangeInput, setRangeInput] = useState('');
   const [extractAsSeparateZip, setExtractAsSeparateZip] = useState(false);
+  const [splitMode, setSplitMode] = useState<'ranges' | 'every-n' | 'every-page'>('ranges');
+  const [splitChunkSize, setSplitChunkSize] = useState(2);
+  const [splitCutPoints, setSplitCutPoints] = useState<number[]>([]);
 
   // Compress & Web Optimize state
+  const [compressMode, setCompressMode] = useState<'raster' | 'lossless'>('raster');
   const [compressDpi, setCompressDpi] = useState(toolId === 'optimize-web' ? 120 : 140);
   const [compressQuality, setCompressQuality] = useState(toolId === 'optimize-web' ? 0.64 : 0.68);
   const [webGrayscale, setWebGrayscale] = useState(false);
@@ -260,6 +289,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [ocrSourceUrl, setOcrSourceUrl] = useState<string | null>(null);
   const [ocrLang, setOcrLang] = useState<'vie+eng' | 'vie' | 'eng'>('vie+eng');
   const [ocrPdfPage, setOcrPdfPage] = useState(1);
+  const [ocrScope, setOcrScope] = useState<'single' | 'all'>('single');
   const [ocrText, setOcrText] = useState('');
   const [ocrStatus, setOcrStatus] = useState('');
 
@@ -300,6 +330,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setResultMeta('');
     setLastSavedDoc(null);
     setExportedImages([]);
+    setExportedPdfs([]);
     setExportedZip(null);
   };
 
@@ -309,10 +340,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setOverlayFile(null);
     setOverlayPagePreview(null);
     imageItemsHistory.reset([]);
-    setThumbs([]);
+    setThumbMap({});
+    setThumbPageIndex(0);
     orgPagesHistory.reset([]);
     setSelectedPages([]);
     setRangeInput('');
+    setSplitCutPoints([]);
     sigPlacementsHistory.reset([]);
     setSelectedPlacementId(null);
     setSignPagePreview(null);
@@ -320,6 +353,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setLivePagePreview(null);
     setCustomExportName('');
     setOcrSourceUrl(null);
+    setOcrScope('single');
     setOcrText('');
     setOcrStatus('');
     if (isFileDelegatedStudio) {
@@ -340,27 +374,51 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         toolId === 'rotate' ||
         toolId === 'organize'
       ) {
-        const t = await renderPdfThumbnails(item.blob, 200, 50);
-        if (seq !== loadSeqRef.current) return;
-        setThumbs(t);
-        if (toolId === 'split' || toolId === 'extract-pages') {
-          setSelectedPages(t.map((x) => x.pageNumber));
-          setRangeInput(`1-${item.pageCount}`);
+        setThumbPageIndex(0);
+        setThumbMap({});
+
+        // Initialize full page models for ALL pages (even >50 pages) so no page is ever dropped
+        const allPageNums = Array.from({ length: item.pageCount }, (_, i) => i + 1);
+        if (toolId === 'split') {
+          if (item.pageCount >= 2) {
+            const mid = Math.ceil(item.pageCount / 2);
+            setSplitCutPoints([mid]);
+            setRangeInput(`1-${mid}, ${mid + 1}-${item.pageCount}`);
+          } else {
+            setSplitCutPoints([]);
+            setRangeInput('1');
+          }
+          setSelectedPages(allPageNums);
+        }
+        if (toolId === 'extract-pages') {
+          setSelectedPages(allPageNums);
+          setRangeInput(item.pageCount > 1 ? `1-${item.pageCount}` : '1');
         }
         if (toolId === 'delete-pages') {
           setSelectedPages([]); // pages marked for deletion
         }
         if (toolId === 'organize' || toolId === 'rotate') {
+          const stamp = Date.now();
           orgPagesHistory.reset(
-            t.map((x, idx) => ({
-              id: `org_${idx}_${Date.now()}`,
+            allPageNums.map((pageNumber, idx) => ({
+              id: `org_${idx}_${stamp}`,
               sourceIndex: idx,
-              pageNumber: x.pageNumber,
-              thumbnail: x.dataUrl,
+              pageNumber,
+              thumbnail: '',
               rotationDelta: 0,
             }))
           );
         }
+
+        // Render first visible page slice thumbnails right away
+        const firstSliceEnd = Math.min(item.pageCount, THUMB_PAGE_SIZE);
+        const t = await renderPdfThumbnailRange(item.blob, 1, firstSliceEnd, 200);
+        if (seq !== loadSeqRef.current) return;
+        const map: Record<number, string> = {};
+        for (const itemThumb of t) {
+          map[itemThumb.pageNumber] = itemThumb.dataUrl;
+        }
+        setThumbMap(map);
       } else if (toolId === 'sign') {
         setSignPageNum(1);
         sigPlacementsHistory.reset([]);
@@ -370,6 +428,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         setSignPagePreview(rendered.dataUrl);
       } else if (toolId === 'ocr') {
         setOcrPdfPage(1);
+        setOcrScope('single');
         const rendered = await renderPdfPage(item.blob, 1, 1.8);
         if (seq !== loadSeqRef.current) return;
         setOcrSourceUrl(rendered.dataUrl);
@@ -380,6 +439,60 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       }
     }
   };
+
+  // Lazily render thumbnails for any page slice > 48 when paginating large PDFs
+  useEffect(() => {
+    if (
+      !singlePdf ||
+      !(
+        toolId === 'split' ||
+        toolId === 'extract-pages' ||
+        toolId === 'delete-pages' ||
+        toolId === 'rotate' ||
+        toolId === 'organize'
+      )
+    ) {
+      return;
+    }
+
+    const sliceStart = thumbPageIndex * THUMB_PAGE_SIZE + 1;
+    const sliceEnd = Math.min(singlePdf.pageCount, sliceStart + THUMB_PAGE_SIZE - 1);
+    if (sliceStart > singlePdf.pageCount) return;
+
+    // Collect needed source page numbers for the visible slice (handles reordered orgPages too)
+    let neededPages: number[] = [];
+    if (toolId === 'organize' || toolId === 'rotate') {
+      const visibleItems = orgPages.slice(thumbPageIndex * THUMB_PAGE_SIZE, (thumbPageIndex + 1) * THUMB_PAGE_SIZE);
+      neededPages = visibleItems.map((p) => p.pageNumber);
+    } else {
+      for (let p = sliceStart; p <= sliceEnd; p++) neededPages.push(p);
+    }
+
+    const missing = neededPages.filter((p) => !thumbMap[p]);
+    if (missing.length === 0) return;
+
+    const reqId = ++thumbReqRef.current;
+    const minPage = Math.min(...missing);
+    const maxPage = Math.max(...missing);
+    setLoadingThumbSlice(true);
+    renderPdfThumbnailRange(singlePdf.blob, minPage, maxPage, 200)
+      .then((rendered) => {
+        if (reqId !== thumbReqRef.current) return;
+        setThumbMap((prev) => {
+          const next = { ...prev };
+          for (const r of rendered) next[r.pageNumber] = r.dataUrl;
+          return next;
+        });
+      })
+      .catch(() => {
+        // Keep graceful placeholder if rendering fails
+      })
+      .finally(() => {
+        if (reqId === thumbReqRef.current) {
+          setLoadingThumbSlice(false);
+        }
+      });
+  }, [singlePdf, thumbPageIndex, toolId, orgPages, thumbMap]);
 
   useEffect(() => {
     resetResult();
@@ -392,7 +505,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       sizeBytes: initialDoc.sizeBytes,
     };
     pdfFilesHistory.reset([item]);
-    loadSinglePdfDetails(item);
+    if (toolId !== 'unlock') {
+      loadSinglePdfDetails(item);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialDoc?.id, toolId]);
 
@@ -408,7 +523,13 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       : null;
 
   useUndoRedoHotkeys({
-    enabled: Boolean(activeToolHistory) && !showSigPad && !pendingReview && !resultBlob && !exportedZip,
+    enabled:
+      Boolean(activeToolHistory) &&
+      !showSigPad &&
+      !pendingReview &&
+      !resultBlob &&
+      !exportedZip &&
+      exportedPdfs.length === 0,
     canUndo: Boolean(activeToolHistory?.canUndo),
     canRedo: Boolean(activeToolHistory?.canRedo),
     onUndo: () => activeToolHistory?.undo(),
@@ -790,9 +911,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     }
 
     if ((toolId === 'compress' || toolId === 'optimize-web') && singlePdf) {
-      const out = await compressPdf(
+      const res = await compressPdfSmart(
         singlePdf.blob,
         {
+          mode: compressMode,
           dpi: compressDpi,
           quality: compressQuality,
           grayscale: toolId === 'optimize-web' ? webGrayscale : false,
@@ -801,12 +923,18 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       );
       const savedPct = Math.max(
         0,
-        Math.round((1 - out.size / Math.max(1, singlePdf.sizeBytes)) * 100)
+        Math.round((1 - res.outputBytes / Math.max(1, res.originalBytes)) * 100)
       );
+      const extraNote =
+        res.usedMode === 'original'
+          ? `${formatBytes(res.originalBytes)} · Tệp gốc đã rất gọn (giữ nguyên để không làm tăng dung lượng)`
+          : `${formatBytes(res.originalBytes)} → ${formatBytes(res.outputBytes)} (Giảm ${savedPct}%${
+              res.usedMode === 'lossless' ? ' · Giữ nguyên chữ copy được' : ''
+            })`;
       return {
-        blob: out,
+        blob: res.blob,
         filename: `${singlePdf.name.replace(/\.pdf$/i, '')}-${toolId === 'optimize-web' ? 'web' : 'nen'}.pdf`,
-        extraNote: `${formatBytes(singlePdf.sizeBytes)} → ${formatBytes(out.size)} (Giảm ${savedPct}%)`,
+        extraNote,
       };
     }
 
@@ -947,6 +1075,56 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     return null;
   };
 
+  const getActiveSplitGroups = (): SplitPageGroup[] => {
+    if (!singlePdf) return [];
+    if (splitMode === 'every-n') {
+      return buildFixedChunkGroups(singlePdf.pageCount, splitChunkSize);
+    }
+    if (splitMode === 'every-page') {
+      return Array.from({ length: singlePdf.pageCount }, (_, i) => ({
+        label: String(i + 1),
+        indices: [i],
+      }));
+    }
+    if (rangeInput.trim()) {
+      return parseSplitRangeGroups(rangeInput, singlePdf.pageCount);
+    }
+    return buildCutPointGroups(singlePdf.pageCount, splitCutPoints);
+  };
+
+  const handleSaveAllSplitPdfsToLibrary = async () => {
+    if (exportedPdfs.length === 0 || savingAllSplitPdfs) return;
+    setSavingAllSplitPdfs(true);
+    try {
+      for (const fileItem of exportedPdfs) {
+        let firstThumb = '';
+        try {
+          const rendered = await renderPdfPage(fileItem.blob, 1, 0.5);
+          firstThumb = rendered.dataUrl;
+        } catch {
+          // Ignore thumbnail error
+        }
+        const doc: SavedDocument = {
+          id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: fileItem.filename,
+          category: 'Đã xử lý',
+          pageCount: fileItem.pageCount,
+          sizeBytes: fileItem.sizeBytes,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          thumbnailDataUrl: firstThumb,
+          blob: fileItem.blob,
+        };
+        await onSaveDocument(doc);
+      }
+      onNotify(`Đã lưu toàn bộ ${exportedPdfs.length} tệp PDF vào Thư viện!`);
+    } catch {
+      onNotify('Không thể lưu một số tệp vào Thư viện. Vui lòng thử lại.');
+    } finally {
+      setSavingAllSplitPdfs(false);
+    }
+  };
+
   const handleStudioChainNextTool = (blob: Blob, filename: string, extraNote?: string) => {
     setPendingStudioChain({ blob, filename, extraNote });
     setShowNextToolMatrix(true);
@@ -1019,15 +1197,57 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     setProcessing(true);
     setProgress(10);
     try {
-      if (toolId === 'extract-pages' && extractAsSeparateZip && singlePdf) {
+      if (toolId === 'split' && singlePdf) {
+        const groups = getActiveSplitGroups();
+        if (groups.length === 0) {
+          onNotify('Vui lòng nhập ít nhất 1 khoảng trang hợp lệ (ví dụ: 1-3, 4-6).');
+          return;
+        }
+        if (groups.length === 1) {
+          const out = await splitPdf(singlePdf.blob, groups[0].indices, (p) => setProgress(p));
+          await finalizePdfOutput(
+            out,
+            `${singlePdf.name.replace(/\.pdf$/i, '')}-tr${groups[0].label}.pdf`,
+            `${groups[0].indices.length} trang (Trang ${groups[0].label}) · ${formatBytes(out.size)}`
+          );
+        } else {
+          const basePrefix = customExportName.trim() || singlePdf.name.replace(/\.pdf$/i, '');
+          const { files, zipBlob } = await splitPdfIntoMultipleFiles(
+            singlePdf.blob,
+            basePrefix,
+            groups,
+            (p) => setProgress(p)
+          );
+          setExportedPdfs(files);
+          setExportedZip(zipBlob);
+          setResultName(`${basePrefix.replace(/\.pdf$/i, '')}-tach-${files.length}-tep.zip`);
+          setResultMeta(`${files.length} tệp PDF riêng lẻ · Gói ZIP ${formatBytes(zipBlob.size)}`);
+          onNotify(`Đã tách thành ${files.length} tệp PDF riêng lẻ! Bạn có thể tải từng tệp hoặc tải trọn bộ ZIP.`);
+        }
+      } else if (toolId === 'extract-pages' && extractAsSeparateZip && singlePdf) {
         const indices = rangeInput.trim()
           ? parsePageRangeExpression(rangeInput, singlePdf.pageCount)
           : selectedPages.map((p) => p - 1);
-        const zip = await extractPagesAsSeparateZip(singlePdf.blob, indices, (p) => setProgress(p));
-        setExportedZip(zip);
-        setResultName(`${singlePdf.name.replace(/\.pdf$/i, '')}-cac-trang.zip`);
-        setResultMeta(`${indices.length} tệp PDF riêng lẻ · ${formatBytes(zip.size)}`);
-        onNotify(`Đã tách ${indices.length} trang thành tệp nén ZIP!`);
+        if (indices.length === 0) {
+          onNotify('Vui lòng chọn ít nhất 1 trang để xuất.');
+          return;
+        }
+        const groups: SplitPageGroup[] = indices.map((idx) => ({
+          label: String(idx + 1),
+          indices: [idx],
+        }));
+        const basePrefix = customExportName.trim() || singlePdf.name.replace(/\.pdf$/i, '');
+        const { files, zipBlob } = await splitPdfIntoMultipleFiles(
+          singlePdf.blob,
+          basePrefix,
+          groups,
+          (p) => setProgress(p)
+        );
+        setExportedPdfs(files);
+        setExportedZip(zipBlob);
+        setResultName(`${basePrefix.replace(/\.pdf$/i, '')}-cac-trang.zip`);
+        setResultMeta(`${files.length} tệp PDF riêng lẻ · Gói ZIP ${formatBytes(zipBlob.size)}`);
+        onNotify(`Đã tách ${files.length} trang thành các tệp PDF riêng lẻ!`);
       } else if (toolId === 'pdf-to-images' && singlePdf) {
         const { images, zipBlob } = await pdfToImages(
           singlePdf.blob,
@@ -1059,19 +1279,53 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
         onNotify(`Đã trích xuất ${images.length} hình ảnh từ PDF!`);
       } else if (toolId === 'ocr' && ocrSourceUrl) {
         setOcrStatus('Đang tải bộ nhận diện ngôn ngữ...');
-        const worker = await createWorker(ocrLang, 1, {
-          logger: (m) => {
-            if (typeof m.progress === 'number') setProgress(Math.round(m.progress * 100));
-            if (m.status === 'recognizing text') setOcrStatus('Gấu trúc đang đọc văn bản...');
-          },
-        });
-        const {
-          data: { text },
-        } = await worker.recognize(ocrSourceUrl);
-        await worker.terminate();
-        setOcrText(text.trim());
-        setOcrStatus('');
-        onNotify('Đã trích xuất văn bản hoàn tất!');
+        let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+        try {
+          worker = await createWorker(ocrLang, 1, {
+            logger: (m) => {
+              if (ocrScope === 'single' && typeof m.progress === 'number') {
+                setProgress(Math.round(m.progress * 100));
+              }
+              if (ocrScope === 'single' && m.status === 'recognizing text') {
+                setOcrStatus('Gấu trúc đang đọc văn bản...');
+              }
+            },
+          });
+
+          if (singlePdf && ocrScope === 'all' && singlePdf.pageCount > 1) {
+            const pageChunks: string[] = [];
+            for (let p = 1; p <= singlePdf.pageCount; p++) {
+              setOcrStatus(`Gấu trúc đang đọc trang ${p}/${singlePdf.pageCount}...`);
+              setProgress(Math.round(((p - 1) / singlePdf.pageCount) * 100));
+              const rendered = await renderPdfPage(singlePdf.blob, p, 1.8);
+              const {
+                data: { text },
+              } = await worker.recognize(rendered.dataUrl);
+              pageChunks.push(`--- Trang ${p} ---\n${text.trim() || '(Không phát hiện chữ trên trang này)'}`);
+              setProgress(Math.round((p / singlePdf.pageCount) * 100));
+            }
+            setOcrText(pageChunks.join('\n\n'));
+            onNotify(`Đã nhận diện OCR toàn bộ ${singlePdf.pageCount} trang PDF!`);
+          } else {
+            const {
+              data: { text },
+            } = await worker.recognize(ocrSourceUrl);
+            setOcrText(text.trim());
+            onNotify('Đã trích xuất văn bản hoàn tất!');
+          }
+        } catch (ocrErr) {
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            throw new Error(
+              'Thiết bị đang ngoại tuyến. OCR cần kết nối mạng ở lần chạy đầu tiên để tải gói ngôn ngữ.'
+            );
+          }
+          throw ocrErr;
+        } finally {
+          setOcrStatus('');
+          if (worker) {
+            await worker.terminate().catch(() => {});
+          }
+        }
       } else {
         const built = await buildCurrentToolPdf();
         if (built) {
@@ -1249,7 +1503,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
       (toolId === 'ocr' && !ocrSourceUrl) ||
       (toolId !== 'images-to-pdf' && toolId !== 'ocr' && pdfFiles.length === 0));
 
-  const hasResult = Boolean(resultBlob || exportedZip);
+  const activeSplitGroups = toolId === 'split' && singlePdf ? getActiveSplitGroups() : [];
+  const hasResult = Boolean(resultBlob || exportedZip || exportedPdfs.length > 0);
   const hasLoadedInput = isFileDelegatedStudio ? studioHasFile : !needsFileUpload;
 
   const canChainNextPdf =
@@ -1257,12 +1512,60 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     toolId !== 'pdf-to-images' &&
     toolId !== 'extract-images' &&
     toolId !== 'ocr' &&
+    !(toolId === 'split' && activeSplitGroups.length > 1) &&
     !(toolId === 'extract-pages' && extractAsSeparateZip);
 
   const openNextToolMatrix = () => {
     if (loadingInput || processing) return;
     setPendingStudioChain(null);
     setShowNextToolMatrix(true);
+  };
+
+  const renderPageSliceControls = (totalCount: number) => {
+    const totalSlices = Math.ceil(totalCount / THUMB_PAGE_SIZE);
+    if (totalSlices <= 1) return null;
+    const safeIdx = Math.min(thumbPageIndex, totalSlices - 1);
+    const startNum = safeIdx * THUMB_PAGE_SIZE + 1;
+    const endNum = Math.min(totalCount, (safeIdx + 1) * THUMB_PAGE_SIZE);
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[#F7F9F5] border border-[#E2EAE0] px-3.5 py-2.5 text-xs">
+        <div className="flex items-center gap-2 text-[#56655C] font-medium">
+          <span>
+            Đang hiển thị trang <strong className="text-[#1C2420] font-mono">{startNum}–{endNum}</strong> /{' '}
+            <strong className="text-[#1C2420] font-mono">{totalCount}</strong> (tất cả {totalCount} trang đều được giữ nguyên khi xuất)
+          </span>
+          {loadingThumbSlice && (
+            <span className="inline-flex items-center gap-1 text-[#2F855A] font-semibold">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Đang tải ảnh trang...
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={safeIdx <= 0}
+            onClick={() => setThumbPageIndex((i) => Math.max(0, i - 1))}
+            className="min-h-[34px] px-2.5 rounded-lg bg-white border border-[#DCE5D9] text-[#1C2420] font-semibold disabled:opacity-40 inline-flex items-center gap-1"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            <span>Nhóm trước</span>
+          </button>
+          <span className="px-2 font-mono font-bold text-[#1C2420]">
+            {safeIdx + 1}/{totalSlices}
+          </span>
+          <button
+            type="button"
+            disabled={safeIdx >= totalSlices - 1}
+            onClick={() => setThumbPageIndex((i) => Math.min(totalSlices - 1, i + 1))}
+            className="min-h-[34px] px-2.5 rounded-lg bg-white border border-[#DCE5D9] text-[#1C2420] font-semibold disabled:opacity-40 inline-flex items-center gap-1"
+          >
+            <span>Nhóm sau</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    );
   };
 
   const renderLivePageFrame = (opts?: {
@@ -1853,229 +2156,608 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             </div>
           )}
 
-          {/* SPLIT & EXTRACT PAGES */}
-          {(toolId === 'split' || toolId === 'extract-pages') && singlePdf && (
-            <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <div className="text-sm font-bold text-[#1C2420]">{singlePdf.name}</div>
-                  <div className="text-xs text-[#56655C] font-mono tabular-nums">
-                    {singlePdf.pageCount} trang · {formatBytes(singlePdf.sizeBytes)}
+          {/* SPLIT PDF (MULTI-FILE) & EXTRACT PAGES */}
+          {(toolId === 'split' || toolId === 'extract-pages') && singlePdf && (() => {
+            const totalSlices = Math.max(1, Math.ceil(singlePdf.pageCount / THUMB_PAGE_SIZE));
+            const safeSlice = Math.min(thumbPageIndex, totalSlices - 1);
+            const sliceStart = safeSlice * THUMB_PAGE_SIZE + 1;
+            const sliceEnd = Math.min(singlePdf.pageCount, sliceStart + THUMB_PAGE_SIZE - 1);
+            const visiblePageNums = Array.from(
+              { length: Math.max(0, sliceEnd - sliceStart + 1) },
+              (_, i) => sliceStart + i
+            );
+
+            // Map each page (1-based) to its color-coded split group index when in split mode
+            const pageToGroupIdx = new Map<number, number>();
+            if (toolId === 'split') {
+              activeSplitGroups.forEach((grp, gIdx) => {
+                grp.indices.forEach((zeroIdx) => {
+                  if (!pageToGroupIdx.has(zeroIdx + 1)) {
+                    pageToGroupIdx.set(zeroIdx + 1, gIdx);
+                  }
+                });
+              });
+            }
+
+            const toggleSplitCutAfter = (pageNum: number) => {
+              if (pageNum >= singlePdf.pageCount) return;
+              const nextCuts = splitCutPoints.includes(pageNum)
+                ? splitCutPoints.filter((c) => c !== pageNum)
+                : [...splitCutPoints, pageNum].sort((a, b) => a - b);
+              setSplitCutPoints(nextCuts);
+              const groups = buildCutPointGroups(singlePdf.pageCount, nextCuts);
+              setRangeInput(groups.map((g) => g.label).join(', '));
+            };
+
+            return (
+              <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-bold text-[#1C2420]">{singlePdf.name}</div>
+                    <div className="text-xs text-[#56655C] font-mono tabular-nums">
+                      {singlePdf.pageCount} trang · {formatBytes(singlePdf.sizeBytes)}
+                    </div>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="min-h-[40px] px-3.5 rounded-xl bg-[#EEF3EC] text-xs font-semibold text-[#1C2420]"
-                >
-                  Đổi tệp khác
-                </button>
-              </div>
-
-              <label className="block space-y-1.5">
-                <span className="text-xs font-semibold text-[#56655C]">
-                  Nhập khoảng trang cần trích xuất (ví dụ: 1-3, 5) hoặc chạm trực tiếp từng trang
-                </span>
-                <input
-                  type="text"
-                  value={rangeInput}
-                  onChange={(e) => setRangeInput(e.target.value)}
-                  placeholder="1-3, 5"
-                  className="w-full min-h-[44px] rounded-xl border border-[#DCE5D9] px-3.5 text-sm font-mono text-[#1C2420] focus:outline-none focus:border-[#2F855A]"
-                />
-              </label>
-
-              {toolId === 'extract-pages' && (
-                <div className="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
-                    onClick={() => setExtractAsSeparateZip(false)}
-                    className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold ${
-                      !extractAsSeparateZip ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
-                    }`}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[#EEF3EC] text-xs font-semibold text-[#1C2420]"
                   >
-                    Gộp các trang đã chọn vào 1 PDF
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExtractAsSeparateZip(true)}
-                    className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold ${
-                      extractAsSeparateZip ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
-                    }`}
-                  >
-                    Tách mỗi trang thành 1 file PDF (.ZIP)
+                    Đổi tệp khác
                   </button>
                 </div>
-              )}
 
-              <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-7 gap-3">
-                {thumbs.map((t) => {
-                  const selected = selectedPages.includes(t.pageNumber);
-                  return (
-                    <button
-                      key={t.pageNumber}
-                      type="button"
-                      onClick={() => {
-                        const next = selected
-                          ? selectedPages.filter((p) => p !== t.pageNumber)
-                          : [...selectedPages, t.pageNumber].sort((a, b) => a - b);
-                        setSelectedPages(next);
-                        setRangeInput(next.join(', '));
-                      }}
-                      className={`relative rounded-xl overflow-hidden border-2 p-1.5 transition-all ${
-                        selected ? 'border-[#2F855A] bg-[#E6F4EC]' : 'border-[#E2EAE0] bg-[#FAFBF9] opacity-65'
-                      }`}
-                    >
-                      <img src={t.dataUrl} alt={`Trang ${t.pageNumber}`} className="w-full aspect-[3/4] object-contain bg-white rounded-lg" />
-                      <div className="mt-1 flex items-center justify-between text-[11px] font-mono tabular-nums px-1">
-                        <span>Tr {t.pageNumber}</span>
-                        {selected && <Check className="w-3.5 h-3.5 text-[#2F855A]" />}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+                {toolId === 'split' ? (
+                  <div className="space-y-3.5">
+                    {/* 3 Split Modes */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {(
+                        [
+                          {
+                            id: 'ranges',
+                            title: 'Tách theo khoảng trang',
+                            desc: 'Mỗi khoảng ra 1 file PDF riêng (VD: 1-3, 4-6)',
+                          },
+                          {
+                            id: 'every-n',
+                            title: 'Tách đều mỗi N trang',
+                            desc: 'Tự động chia đều thành nhiều file PDF',
+                          },
+                          {
+                            id: 'every-page',
+                            title: 'Tách từng trang lẻ',
+                            desc: `Xuất ${singlePdf.pageCount} file PDF (mỗi file 1 trang)`,
+                          },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setSplitMode(m.id)}
+                          className={`text-left p-3 rounded-2xl border transition-all ${
+                            splitMode === m.id
+                              ? 'border-[#2F855A] bg-[#F4FAF6] shadow-2xs'
+                              : 'border-[#E2EAE0] bg-[#FAFBF9] hover:bg-white'
+                          }`}
+                        >
+                          <div className="text-xs font-extrabold text-[#1C2420] flex items-center gap-1.5">
+                            <Scissors className={`w-3.5 h-3.5 ${splitMode === m.id ? 'text-[#2F855A]' : 'text-[#56655C]'}`} />
+                            <span>{m.title}</span>
+                          </div>
+                          <div className="text-[11px] text-[#56655C] mt-0.5 leading-snug">{m.desc}</div>
+                        </button>
+                      ))}
+                    </div>
 
-          {/* DELETE PAGES */}
-          {toolId === 'delete-pages' && singlePdf && (
-            <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <div className="text-sm font-bold text-[#1C2420]">{singlePdf.name}</div>
-                  <div className="text-xs text-[#56655C] tabular-nums">
-                    Chạm vào các trang muốn xóa · Đang chọn xóa <strong className="text-[#8C3B2B]">{selectedPages.length}</strong> / {singlePdf.pageCount} trang
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedPages([])}
-                  className="min-h-[38px] px-3 rounded-xl bg-[#EEF3EC] text-xs font-semibold"
-                >
-                  Bỏ chọn tất cả
-                </button>
-              </div>
-              <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-7 gap-3">
-                {thumbs.map((t) => {
-                  const markedDelete = selectedPages.includes(t.pageNumber);
-                  return (
-                    <button
-                      key={t.pageNumber}
-                      type="button"
-                      onClick={() =>
-                        setSelectedPages((prev) =>
-                          markedDelete ? prev.filter((p) => p !== t.pageNumber) : [...prev, t.pageNumber]
-                        )
-                      }
-                      className={`relative rounded-xl overflow-hidden border-2 p-1.5 transition-all ${
-                        markedDelete ? 'border-[#DC2626] bg-[#FEF2F2] opacity-75' : 'border-[#E2EAE0] bg-white'
-                      }`}
-                    >
-                      <img src={t.dataUrl} alt={`Trang ${t.pageNumber}`} className="w-full aspect-[3/4] object-contain bg-white rounded-lg" />
-                      {markedDelete && (
-                        <div className="absolute inset-0 flex items-center justify-center bg-red-600/20">
-                          <span className="px-2 py-0.5 rounded bg-[#DC2626] text-white text-[10px] font-bold">
-                            SẼ XÓA
+                    {splitMode === 'ranges' && (
+                      <div className="space-y-2">
+                        <label className="block space-y-1.5">
+                          <span className="text-xs font-semibold text-[#56655C]">
+                            Nhập các khoảng trang ngăn cách bằng dấu phẩy (mỗi khoảng = 1 file PDF riêng), hoặc chạm vào trang bên dưới để đặt vết cắt:
                           </span>
+                          <input
+                            type="text"
+                            value={rangeInput}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setRangeInput(val);
+                              const parsed = parseSplitRangeGroups(val, singlePdf.pageCount);
+                              const derivedCuts: number[] = [];
+                              for (let i = 0; i < parsed.length - 1; i++) {
+                                const lastInGroup = parsed[i].indices[parsed[i].indices.length - 1];
+                                if (typeof lastInGroup === 'number' && lastInGroup + 1 < singlePdf.pageCount) {
+                                  derivedCuts.push(lastInGroup + 1);
+                                }
+                              }
+                              setSplitCutPoints(derivedCuts);
+                            }}
+                            placeholder="Ví dụ: 1-3, 4-6, 7-10"
+                            className="w-full min-h-[44px] rounded-xl border border-[#DCE5D9] px-3.5 text-sm font-mono text-[#1C2420] focus:outline-none focus:border-[#2F855A]"
+                          />
+                        </label>
+                        {singlePdf.pageCount >= 2 && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span className="text-[#56655C] font-semibold">Gợi ý nhanh:</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const mid = Math.ceil(singlePdf.pageCount / 2);
+                                setSplitCutPoints([mid]);
+                                setRangeInput(`1-${mid}, ${mid + 1}-${singlePdf.pageCount}`);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-[#EEF3EC] hover:bg-[#E2EAE0] font-semibold text-[#1C2420]"
+                            >
+                              Chia đôi (2 file)
+                            </button>
+                            {singlePdf.pageCount >= 3 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const groups = buildFixedChunkGroups(
+                                    singlePdf.pageCount,
+                                    Math.ceil(singlePdf.pageCount / 3)
+                                  );
+                                  const cuts = groups
+                                    .slice(0, -1)
+                                    .map((g) => g.indices[g.indices.length - 1] + 1);
+                                  setSplitCutPoints(cuts);
+                                  setRangeInput(groups.map((g) => g.label).join(', '));
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-[#EEF3EC] hover:bg-[#E2EAE0] font-semibold text-[#1C2420]"
+                              >
+                                Chia 3 phần
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSplitCutPoints([]);
+                                setRangeInput(`1-${singlePdf.pageCount}`);
+                              }}
+                              className="px-2.5 py-1 rounded-lg border border-[#DCE5D9] text-[#56655C] hover:bg-[#F7F9F5] font-semibold"
+                            >
+                              Xóa vết cắt
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {splitMode === 'every-n' && (
+                      <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-[#F7F9F5] border border-[#E2EAE0] p-3.5">
+                        <span className="text-xs font-bold text-[#1C2420]">Số trang mỗi file PDF:</span>
+                        <div className="flex items-center gap-1.5">
+                          {[1, 2, 3, 5, 10].map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              onClick={() => setSplitChunkSize(n)}
+                              className={`min-h-[34px] px-3 rounded-xl text-xs font-mono font-bold ${
+                                splitChunkSize === n
+                                  ? 'bg-[#2F855A] text-white'
+                                  : 'bg-white border border-[#DCE5D9] text-[#1C2420]'
+                              }`}
+                            >
+                              {n}
+                            </button>
+                          ))}
+                          <input
+                            type="number"
+                            min={1}
+                            max={Math.max(1, singlePdf.pageCount)}
+                            value={splitChunkSize}
+                            onChange={(e) =>
+                              setSplitChunkSize(Math.max(1, Math.min(singlePdf.pageCount, Number(e.target.value) || 1)))
+                            }
+                            aria-label="Số trang mỗi file"
+                            className="w-16 min-h-[34px] rounded-xl border border-[#DCE5D9] bg-white px-2.5 text-xs font-mono font-bold text-center text-[#1C2420]"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Live Preview Summary of Output PDF Files */}
+                    <div className="rounded-2xl bg-[#F4FAF6] border border-[#CBE5D4] p-3.5 space-y-2">
+                      <div className="text-xs font-extrabold text-[#1E563B] flex items-center justify-between gap-2 flex-wrap">
+                        <span>
+                          Kết quả dự kiến: <strong className="font-mono">{activeSplitGroups.length}</strong> tệp PDF riêng lẻ
+                        </span>
+                        <span className="text-[11px] font-medium text-[#2F855A]">
+                          Cho phép tải lẻ từng tệp hoặc tải trọn bộ ZIP
+                        </span>
+                      </div>
+                      {activeSplitGroups.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                          {activeSplitGroups.slice(0, 24).map((grp, idx) => {
+                            const palette = SPLIT_GROUP_STYLES[idx % SPLIT_GROUP_STYLES.length];
+                            return (
+                              <span
+                                key={`${grp.label}-${idx}`}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold ${palette.badge}`}
+                              >
+                                <FileText className="w-3 h-3" />
+                                <span>
+                                  Phần {idx + 1}: Tr {grp.label} ({grp.indices.length} tr)
+                                </span>
+                              </span>
+                            );
+                          })}
+                          {activeSplitGroups.length > 24 && (
+                            <span className="px-2.5 py-1 rounded-lg bg-white border border-[#DCE5D9] text-[11px] font-semibold text-[#56655C]">
+                              +{activeSplitGroups.length - 24} tệp nữa...
+                            </span>
+                          )}
                         </div>
                       )}
-                      <div className="mt-1 text-center text-[11px] font-mono tabular-nums text-[#56655C]">
-                        Tr {t.pageNumber}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <label className="block space-y-1.5">
+                      <span className="text-xs font-semibold text-[#56655C]">
+                        Nhập khoảng trang cần trích xuất (ví dụ: 1-3, 5) hoặc chạm trực tiếp từng trang bên dưới
+                      </span>
+                      <input
+                        type="text"
+                        value={rangeInput}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setRangeInput(val);
+                          const parsed = parsePageRangeExpression(val, singlePdf.pageCount).map((idx) => idx + 1);
+                          setSelectedPages(parsed);
+                        }}
+                        placeholder="1-3, 5"
+                        className="w-full min-h-[44px] rounded-xl border border-[#DCE5D9] px-3.5 text-sm font-mono text-[#1C2420] focus:outline-none focus:border-[#2F855A]"
+                      />
+                    </label>
 
-          {/* ROTATE PDF */}
-          {toolId === 'rotate' && singlePdf && (
-            <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="text-sm font-bold text-[#1C2420]">{singlePdf.name}</div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    disabled={!orgPagesHistory.canUndo}
-                    onClick={orgPagesHistory.undo}
-                    aria-label="Hoàn tác"
-                    title="Hoàn tác (Ctrl+Z)"
-                    className="min-h-[40px] min-w-[40px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
-                  >
-                    <Undo2 className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!orgPagesHistory.canRedo}
-                    onClick={orgPagesHistory.redo}
-                    aria-label="Làm lại"
-                    title="Làm lại (Ctrl+Y)"
-                    className="min-h-[40px] min-w-[40px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
-                  >
-                    <Redo2 className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setOrgPages((prev) => prev.map((p) => ({ ...p, rotationDelta: (p.rotationDelta + 90) % 360 })))
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => setExtractAsSeparateZip(false)}
+                        className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold ${
+                          !extractAsSeparateZip ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
+                        }`}
+                      >
+                        Gộp các trang đã chọn vào 1 PDF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExtractAsSeparateZip(true)}
+                        className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold ${
+                          extractAsSeparateZip ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
+                        }`}
+                      >
+                        Tách mỗi trang thành 1 file PDF riêng
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="text-[#56655C] font-semibold">Chọn nhanh ({selectedPages.length}/{singlePdf.pageCount} trang):</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const all = Array.from({ length: singlePdf.pageCount }, (_, i) => i + 1);
+                          setSelectedPages(all);
+                          setRangeInput(`1-${singlePdf.pageCount}`);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#EEF3EC] hover:bg-[#E2EAE0] font-semibold text-[#1C2420]"
+                      >
+                        Tất cả
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const odds = Array.from({ length: singlePdf.pageCount }, (_, i) => i + 1).filter((p) => p % 2 === 1);
+                          setSelectedPages(odds);
+                          setRangeInput(formatPageIndicesLabel(odds.map((p) => p - 1)));
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#EEF3EC] hover:bg-[#E2EAE0] font-semibold text-[#1C2420]"
+                      >
+                        Trang lẻ
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const evens = Array.from({ length: singlePdf.pageCount }, (_, i) => i + 1).filter((p) => p % 2 === 0);
+                          setSelectedPages(evens);
+                          setRangeInput(formatPageIndicesLabel(evens.map((p) => p - 1)));
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#EEF3EC] hover:bg-[#E2EAE0] font-semibold text-[#1C2420]"
+                      >
+                        Trang chẵn
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedPages([]);
+                          setRangeInput('');
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-[#DCE5D9] text-[#56655C] hover:bg-[#F7F9F5] font-semibold"
+                      >
+                        Bỏ chọn
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {renderPageSliceControls(singlePdf.pageCount)}
+
+                <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-7 gap-3">
+                  {visiblePageNums.map((pageNum) => {
+                    const thumbUrl = thumbMap[pageNum];
+                    if (toolId === 'split') {
+                      const gIdx = pageToGroupIdx.get(pageNum);
+                      const palette =
+                        gIdx !== undefined
+                          ? SPLIT_GROUP_STYLES[gIdx % SPLIT_GROUP_STYLES.length]
+                          : null;
+                      const isCutAfter = splitMode === 'ranges' && splitCutPoints.includes(pageNum);
+                      return (
+                        <button
+                          key={pageNum}
+                          type="button"
+                          onClick={() => {
+                            if (splitMode === 'ranges') {
+                              toggleSplitCutAfter(pageNum);
+                            }
+                          }}
+                          title={
+                            splitMode === 'ranges' && pageNum < singlePdf.pageCount
+                              ? isCutAfter
+                                ? `Bỏ vết cắt sau trang ${pageNum}`
+                                : `Chạm để cắt thành file mới sau trang ${pageNum}`
+                              : `Trang ${pageNum}`
+                          }
+                          className={`relative rounded-xl overflow-hidden border-2 p-1.5 transition-all text-left ${
+                            palette
+                              ? `${palette.border} ${palette.bg}`
+                              : 'border-[#E2EAE0] bg-[#FAFBF9] opacity-55'
+                          }`}
+                        >
+                          <div className="w-full aspect-[3/4] bg-white rounded-lg overflow-hidden flex items-center justify-center">
+                            {thumbUrl ? (
+                              <img src={thumbUrl} alt={`Trang ${pageNum}`} className="w-full h-full object-contain" />
+                            ) : (
+                              <span className="text-[11px] font-mono text-[#7E8D83]">Tr {pageNum}</span>
+                            )}
+                          </div>
+                          {palette && gIdx !== undefined && (
+                            <span
+                              className={`absolute top-2 left-2 px-1.5 py-0.5 rounded-md text-[9px] font-extrabold shadow-xs ${palette.badge}`}
+                            >
+                              Phần {gIdx + 1}
+                            </span>
+                          )}
+                          {isCutAfter && (
+                            <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-[#1C2420] text-white text-[9px] font-bold inline-flex items-center gap-0.5 shadow-xs">
+                              <Scissors className="w-2.5 h-2.5" />
+                              Cắt
+                            </span>
+                          )}
+                          <div className="mt-1 flex items-center justify-between text-[11px] font-mono tabular-nums px-1 text-[#1C2420]">
+                            <span>Tr {pageNum}</span>
+                            {splitMode === 'ranges' && pageNum < singlePdf.pageCount && (
+                              <span className="text-[9px] font-sans text-[#56655C]">
+                                {isCutAfter ? 'Đang cắt' : '+Cắt'}
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      );
                     }
-                    className="min-h-[40px] px-3 rounded-xl bg-[#2F855A] text-white text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <RotateCw className="w-3.5 h-3.5" />
-                    <span>Xoay tất cả +90°</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setOrgPages((prev) => prev.map((p) => ({ ...p, rotationDelta: (p.rotationDelta + 270) % 360 })))
-                    }
-                    className="min-h-[40px] px-3 rounded-xl bg-[#EEF3EC] text-[#1C2420] text-xs font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Xoay tất cả -90°</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOrgPages((prev) => prev.map((p) => ({ ...p, rotationDelta: 0 })))}
-                    className="min-h-[40px] px-3 rounded-xl border border-[#DCE5D9] text-xs font-semibold"
-                  >
-                    Đặt lại
-                  </button>
+
+                    const selected = selectedPages.includes(pageNum);
+                    return (
+                      <button
+                        key={pageNum}
+                        type="button"
+                        onClick={() => {
+                          const next = selected
+                            ? selectedPages.filter((p) => p !== pageNum)
+                            : [...selectedPages, pageNum].sort((a, b) => a - b);
+                          setSelectedPages(next);
+                          setRangeInput(formatPageIndicesLabel(next.map((p) => p - 1)));
+                        }}
+                        className={`relative rounded-xl overflow-hidden border-2 p-1.5 transition-all ${
+                          selected ? 'border-[#2F855A] bg-[#E6F4EC]' : 'border-[#E2EAE0] bg-[#FAFBF9] opacity-65'
+                        }`}
+                      >
+                        <div className="w-full aspect-[3/4] bg-white rounded-lg overflow-hidden flex items-center justify-center">
+                          {thumbUrl ? (
+                            <img src={thumbUrl} alt={`Trang ${pageNum}`} className="w-full h-full object-contain" />
+                          ) : (
+                            <span className="text-[11px] font-mono text-[#7E8D83]">Tr {pageNum}</span>
+                          )}
+                        </div>
+                        <div className="mt-1 flex items-center justify-between text-[11px] font-mono tabular-nums px-1">
+                          <span>Tr {pageNum}</span>
+                          {selected && <Check className="w-3.5 h-3.5 text-[#2F855A]" />}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
+            );
+          })()}
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-                {orgPages.map((p, idx) => (
+          {/* DELETE PAGES */}
+          {toolId === 'delete-pages' && singlePdf && (() => {
+            const totalSlices = Math.max(1, Math.ceil(singlePdf.pageCount / THUMB_PAGE_SIZE));
+            const safeSlice = Math.min(thumbPageIndex, totalSlices - 1);
+            const sliceStart = safeSlice * THUMB_PAGE_SIZE + 1;
+            const sliceEnd = Math.min(singlePdf.pageCount, sliceStart + THUMB_PAGE_SIZE - 1);
+            const visiblePageNums = Array.from(
+              { length: Math.max(0, sliceEnd - sliceStart + 1) },
+              (_, i) => sliceStart + i
+            );
+            return (
+              <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-[#1C2420]">{singlePdf.name}</div>
+                    <div className="text-xs text-[#56655C] tabular-nums">
+                      Chạm vào các trang muốn xóa · Đang chọn xóa <strong className="text-[#8C3B2B]">{selectedPages.length}</strong> / {singlePdf.pageCount} trang
+                    </div>
+                  </div>
                   <button
-                    key={p.id}
                     type="button"
-                    onClick={() =>
-                      setOrgPages((prev) =>
-                        prev.map((item, i) =>
-                          i === idx ? { ...item, rotationDelta: (item.rotationDelta + 90) % 360 } : item
-                        )
-                      )
-                    }
-                    className="rounded-2xl border border-[#E2EAE0] p-2.5 bg-[#FAFBF9] hover:border-[#2F855A] space-y-2 text-center"
+                    onClick={() => setSelectedPages([])}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#EEF3EC] text-xs font-semibold"
                   >
-                    <div className="aspect-[3/4] bg-white rounded-xl overflow-hidden flex items-center justify-center border border-[#EEF3EC]">
-                      <img
-                        src={p.thumbnail}
-                        alt={`Trang ${p.pageNumber}`}
-                        style={{ transform: `rotate(${p.rotationDelta}deg)` }}
-                        className="max-w-full max-h-full object-contain transition-transform duration-150"
-                      />
-                    </div>
-                    <div className="text-[11px] font-mono tabular-nums text-[#56655C]">
-                      Tr {p.pageNumber} · {p.rotationDelta}°
-                    </div>
+                    Bỏ chọn tất cả
                   </button>
-                ))}
+                </div>
+
+                {renderPageSliceControls(singlePdf.pageCount)}
+
+                <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-7 gap-3">
+                  {visiblePageNums.map((pageNum) => {
+                    const markedDelete = selectedPages.includes(pageNum);
+                    const thumbUrl = thumbMap[pageNum];
+                    return (
+                      <button
+                        key={pageNum}
+                        type="button"
+                        onClick={() =>
+                          setSelectedPages((prev) =>
+                            markedDelete ? prev.filter((p) => p !== pageNum) : [...prev, pageNum]
+                          )
+                        }
+                        className={`relative rounded-xl overflow-hidden border-2 p-1.5 transition-all ${
+                          markedDelete ? 'border-[#DC2626] bg-[#FEF2F2] opacity-75' : 'border-[#E2EAE0] bg-white'
+                        }`}
+                      >
+                        <div className="w-full aspect-[3/4] bg-white rounded-lg overflow-hidden flex items-center justify-center">
+                          {thumbUrl ? (
+                            <img src={thumbUrl} alt={`Trang ${pageNum}`} className="w-full h-full object-contain" />
+                          ) : (
+                            <span className="text-[11px] font-mono text-[#7E8D83]">Tr {pageNum}</span>
+                          )}
+                        </div>
+                        {markedDelete && (
+                          <div className="absolute inset-0 flex items-center justify-center bg-red-600/20">
+                            <span className="px-2 py-0.5 rounded bg-[#DC2626] text-white text-[10px] font-bold">
+                              SẼ XÓA
+                            </span>
+                          </div>
+                        )}
+                        <div className="mt-1 text-center text-[11px] font-mono tabular-nums text-[#56655C]">
+                          Tr {pageNum}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
+
+          {/* ROTATE PDF */}
+          {toolId === 'rotate' && singlePdf && (() => {
+            const totalSlices = Math.max(1, Math.ceil(orgPages.length / THUMB_PAGE_SIZE));
+            const safeSlice = Math.min(thumbPageIndex, totalSlices - 1);
+            const sliceOffset = safeSlice * THUMB_PAGE_SIZE;
+            const visibleOrgPages = orgPages.slice(sliceOffset, sliceOffset + THUMB_PAGE_SIZE);
+            return (
+              <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-sm font-bold text-[#1C2420]">
+                    {singlePdf.name} · {orgPages.length} trang
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={!orgPagesHistory.canUndo}
+                      onClick={orgPagesHistory.undo}
+                      aria-label="Hoàn tác"
+                      title="Hoàn tác (Ctrl+Z)"
+                      className="min-h-[40px] min-w-[40px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
+                    >
+                      <Undo2 className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!orgPagesHistory.canRedo}
+                      onClick={orgPagesHistory.redo}
+                      aria-label="Làm lại"
+                      title="Làm lại (Ctrl+Y)"
+                      className="min-h-[40px] min-w-[40px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
+                    >
+                      <Redo2 className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOrgPages((prev) => prev.map((p) => ({ ...p, rotationDelta: (p.rotationDelta + 90) % 360 })))
+                      }
+                      className="min-h-[40px] px-3 rounded-xl bg-[#2F855A] text-white text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" />
+                      <span>Xoay tất cả +90°</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOrgPages((prev) => prev.map((p) => ({ ...p, rotationDelta: (p.rotationDelta + 270) % 360 })))
+                      }
+                      className="min-h-[40px] px-3 rounded-xl bg-[#EEF3EC] text-[#1C2420] text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Xoay tất cả -90°</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOrgPages((prev) => prev.map((p) => ({ ...p, rotationDelta: 0 })))}
+                      className="min-h-[40px] px-3 rounded-xl border border-[#DCE5D9] text-xs font-semibold"
+                    >
+                      Đặt lại
+                    </button>
+                  </div>
+                </div>
+
+                {renderPageSliceControls(orgPages.length)}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+                  {visibleOrgPages.map((p, localIdx) => {
+                    const globalIdx = sliceOffset + localIdx;
+                    const thumbUrl = thumbMap[p.pageNumber] || p.thumbnail;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() =>
+                          setOrgPages((prev) =>
+                            prev.map((item, i) =>
+                              i === globalIdx ? { ...item, rotationDelta: (item.rotationDelta + 90) % 360 } : item
+                            )
+                          )
+                        }
+                        className="rounded-2xl border border-[#E2EAE0] p-2.5 bg-[#FAFBF9] hover:border-[#2F855A] space-y-2 text-center"
+                      >
+                        <div className="aspect-[3/4] bg-white rounded-xl overflow-hidden flex items-center justify-center border border-[#EEF3EC]">
+                          {thumbUrl ? (
+                            <img
+                              src={thumbUrl}
+                              alt={`Trang ${p.pageNumber}`}
+                              style={{ transform: `rotate(${p.rotationDelta}deg)` }}
+                              className="max-w-full max-h-full object-contain transition-transform duration-150"
+                            />
+                          ) : (
+                            <span className="text-[11px] font-mono text-[#7E8D83]">Tr {p.pageNumber}</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums text-[#56655C]">
+                          Tr {p.pageNumber} · {p.rotationDelta}°
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* COMPRESS & OPTIMIZE FOR WEB */}
           {(toolId === 'compress' || toolId === 'optimize-web') && singlePdf && (
@@ -2097,53 +2779,95 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {[
-                    { label: 'Nhẹ gửi Zalo / Web nhanh', dpi: 100, q: 0.55, desc: 'Giảm tối đa dung lượng' },
-                    { label: 'Cân bằng (Khuyên dùng)', dpi: 140, q: 0.7, desc: 'Chữ rõ, dung lượng gọn' },
-                    { label: 'Chất lượng cao', dpi: 190, q: 0.82, desc: 'Giữ chi tiết ảnh sắc nét' },
-                  ].map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => {
-                        setCompressDpi(preset.dpi);
-                        setCompressQuality(preset.q);
-                      }}
-                      className={`text-left p-3.5 rounded-2xl border transition-all ${
-                        compressDpi === preset.dpi
-                          ? 'border-[#2F855A] bg-[#F4FAF6]'
-                          : 'border-[#E2EAE0] hover:bg-[#FAFBF9]'
-                      }`}
-                    >
-                      <div className="text-sm font-bold text-[#1C2420]">{preset.label}</div>
-                      <div className="text-xs text-[#56655C] mt-0.5">{preset.desc}</div>
-                    </button>
-                  ))}
+                {/* Compression Mode Switch: Preserve Text vs Strong Raster */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setCompressMode('raster')}
+                    className={`text-left p-3.5 rounded-2xl border transition-all ${
+                      compressMode === 'raster'
+                        ? 'border-[#2F855A] bg-[#F4FAF6]'
+                        : 'border-[#E2EAE0] hover:bg-[#FAFBF9]'
+                    }`}
+                  >
+                    <div className="text-sm font-bold text-[#1C2420]">Nén tối đa (File scan / nhiều ảnh)</div>
+                    <div className="text-xs text-[#56655C] mt-0.5">
+                      Giảm dung lượng mạnh nhất. Tự động giữ bản nhỏ hơn nếu tệp gốc đã gọn.
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCompressMode('lossless');
+                      setWebGrayscale(false);
+                    }}
+                    className={`text-left p-3.5 rounded-2xl border transition-all ${
+                      compressMode === 'lossless'
+                        ? 'border-[#2F855A] bg-[#F4FAF6]'
+                        : 'border-[#E2EAE0] hover:bg-[#FAFBF9]'
+                    }`}
+                  >
+                    <div className="text-sm font-bold text-[#1C2420]">Giữ nguyên chữ (Không mất chữ copy)</div>
+                    <div className="text-xs text-[#56655C] mt-0.5">
+                      Tối ưu cấu trúc PDF, giữ 100% văn bản bôi đen &amp; tìm kiếm sắc nét.
+                    </div>
+                  </button>
                 </div>
 
-                <label className="block space-y-1.5">
-                  <div className="flex justify-between text-xs text-[#56655C]">
-                    <span>Chất lượng ảnh nén</span>
-                    <span className="font-mono tabular-nums">{Math.round(compressQuality * 100)}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.35}
-                    max={0.92}
-                    step={0.05}
-                    value={compressQuality}
-                    onChange={(e) => setCompressQuality(Number(e.target.value))}
-                    className="w-full accent-[#2F855A]"
-                  />
-                </label>
+                {compressMode === 'raster' && (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {[
+                        { label: 'Nhẹ gửi Zalo / Web nhanh', dpi: 100, q: 0.55, desc: 'Giảm tối đa dung lượng' },
+                        { label: 'Cân bằng (Khuyên dùng)', dpi: 140, q: 0.7, desc: 'Chữ rõ, dung lượng gọn' },
+                        { label: 'Chất lượng cao', dpi: 190, q: 0.82, desc: 'Giữ chi tiết ảnh sắc nét' },
+                      ].map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setCompressDpi(preset.dpi);
+                            setCompressQuality(preset.q);
+                          }}
+                          className={`text-left p-3.5 rounded-2xl border transition-all ${
+                            compressDpi === preset.dpi
+                              ? 'border-[#2F855A] bg-[#F4FAF6]'
+                              : 'border-[#E2EAE0] hover:bg-[#FAFBF9]'
+                          }`}
+                        >
+                          <div className="text-sm font-bold text-[#1C2420]">{preset.label}</div>
+                          <div className="text-xs text-[#56655C] mt-0.5">{preset.desc}</div>
+                        </button>
+                      ))}
+                    </div>
+
+                    <label className="block space-y-1.5">
+                      <div className="flex justify-between text-xs text-[#56655C]">
+                        <span>Chất lượng ảnh nén</span>
+                        <span className="font-mono tabular-nums">{Math.round(compressQuality * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.35}
+                        max={0.92}
+                        step={0.05}
+                        value={compressQuality}
+                        onChange={(e) => setCompressQuality(Number(e.target.value))}
+                        className="w-full accent-[#2F855A]"
+                      />
+                    </label>
+                  </>
+                )}
 
                 {toolId === 'optimize-web' && (
                   <label className="flex items-center gap-3 p-3.5 rounded-2xl bg-[#F7F9F5] border border-[#E2EAE0] cursor-pointer">
                     <input
                       type="checkbox"
                       checked={webGrayscale}
-                      onChange={(e) => setWebGrayscale(e.target.checked)}
+                      onChange={(e) => {
+                        setWebGrayscale(e.target.checked);
+                        if (e.target.checked) setCompressMode('raster');
+                      }}
                       className="w-4 h-4 accent-[#2F855A]"
                     />
                     <div>
@@ -2158,7 +2882,10 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                 {renderLivePageFrame({
                   title: 'Xem trước trang sau khi nén',
                   grayscale: toolId === 'optimize-web' && webGrayscale,
-                  badge: `${compressDpi} DPI · ${Math.round(compressQuality * 100)}%`,
+                  badge:
+                    compressMode === 'lossless'
+                      ? 'GIỮ NGUYÊN CHỮ'
+                      : `${compressDpi} DPI · ${Math.round(compressQuality * 100)}%`,
                 })}
               </div>
             </div>
@@ -2256,8 +2983,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       onChange={(e) => setAllowCopy(e.target.checked)}
                       className="w-4 h-4 accent-[#2F855A]"
                     />
-                    <span>Cho phép sao chép nội dung</span>
+                    <span>Cấp quyền trích xuất (cờ PDF)</span>
                   </label>
+                </div>
+
+                <div className="rounded-2xl bg-[#FFFBEB] border border-[#FDE68A] px-3.5 py-2.5 text-[11px] text-[#78350F] leading-relaxed">
+                  <strong>Lưu ý bảo mật ngoại tuyến:</strong> Để mã hóa trực tiếp trên máy (không tải tài liệu mật lên máy chủ), các trang sẽ được phẳng hóa thành ảnh bảo mật — ngăn chặn hoàn toàn việc bôi đen sao chép chữ trái phép.
                 </div>
               </div>
 
@@ -2307,6 +3038,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </button>
                 </div>
               </label>
+              <div className="rounded-2xl bg-[#F4FAF6] border border-[#CBE5D4] px-3.5 py-2.5 text-[11px] text-[#1E563B] leading-relaxed max-w-xl">
+                <strong>Xử lý 100% trên thiết bị:</strong> Mật khẩu và tài liệu chỉ giải mã ngay trong trình duyệt của bạn, rồi tạo bản PDF sạch (dạng trang ảnh độ nét cao) không cần nhập lại mật khẩu.
+              </div>
             </div>
           )}
 
@@ -2589,18 +3323,25 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                     </div>
                   </div>
                   <div>
-                    <span className="block text-xs font-semibold text-[#56655C] mb-1.5">Lề trang</span>
-                    <div className="grid grid-cols-3 gap-1">
-                      {(['none', 'small', 'normal'] as const).map((m) => (
+                    <span className="block text-xs font-semibold text-[#56655C] mb-1.5">Khung & Lề</span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {(
+                        [
+                          { id: 'fill', label: 'Tràn' },
+                          { id: 'none', label: '0' },
+                          { id: 'small', label: 'Nhỏ' },
+                          { id: 'normal', label: 'Vừa' },
+                        ] as const
+                      ).map((m) => (
                         <button
-                          key={m}
+                          key={m.id}
                           type="button"
-                          onClick={() => setImgMargin(m)}
+                          onClick={() => setImgMargin(m.id)}
                           className={`min-h-[38px] rounded-lg text-xs font-semibold ${
-                            imgMargin === m ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
+                            imgMargin === m.id ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
                           }`}
                         >
-                          {m === 'none' ? '0' : m === 'small' ? 'Nhỏ' : 'Vừa'}
+                          {m.label}
                         </button>
                       ))}
                     </div>
@@ -2730,117 +3471,133 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
           )}
 
           {/* ORGANIZE PAGES */}
-          {toolId === 'organize' && singlePdf && (
-            <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="text-sm font-bold text-[#1C2420] tabular-nums">
-                  {singlePdf.name} · Còn {orgPages.length} trang
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={!orgPagesHistory.canUndo}
-                    onClick={orgPagesHistory.undo}
-                    aria-label="Hoàn tác"
-                    title="Hoàn tác (Ctrl+Z)"
-                    className="min-h-[38px] min-w-[38px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
-                  >
-                    <Undo2 className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!orgPagesHistory.canRedo}
-                    onClick={orgPagesHistory.redo}
-                    aria-label="Làm lại"
-                    title="Làm lại (Ctrl+Y)"
-                    className="min-h-[38px] min-w-[38px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
-                  >
-                    <Redo2 className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="min-h-[38px] px-3 rounded-xl bg-[#EEF3EC] text-xs font-semibold"
-                  >
-                    Đổi tệp
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-                {orgPages.map((p, idx) => (
-                  <div key={p.id} className="rounded-2xl border border-[#E2EAE0] p-2.5 bg-[#FAFBF9] space-y-2">
-                    <div className="aspect-[3/4] bg-white rounded-xl overflow-hidden flex items-center justify-center border border-[#EEF3EC]">
-                      <img
-                        src={p.thumbnail}
-                        alt={`Trang ${p.pageNumber}`}
-                        style={{ transform: `rotate(${p.rotationDelta}deg)` }}
-                        className="max-w-full max-h-full object-contain transition-transform duration-150"
-                      />
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#56655C]">
-                      <span>VT {idx + 1}</span>
-                      <span>Gốc #{p.pageNumber}</span>
-                    </div>
-                    <div className="grid grid-cols-4 gap-1">
-                      <button
-                        type="button"
-                        disabled={idx === 0}
-                        onClick={() =>
-                          setOrgPages((prev) => {
-                            const next = [...prev];
-                            [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
-                            return next;
-                          })
-                        }
-                        className="min-h-[34px] rounded-lg bg-white border border-[#DCE5D9] disabled:opacity-35 flex items-center justify-center"
-                        aria-label="Sang trái"
-                      >
-                        <ArrowUp className="w-3.5 h-3.5 -rotate-90" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={idx === orgPages.length - 1}
-                        onClick={() =>
-                          setOrgPages((prev) => {
-                            const next = [...prev];
-                            [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
-                            return next;
-                          })
-                        }
-                        className="min-h-[34px] rounded-lg bg-white border border-[#DCE5D9] disabled:opacity-35 flex items-center justify-center"
-                        aria-label="Sang phải"
-                      >
-                        <ArrowDown className="w-3.5 h-3.5 -rotate-90" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setOrgPages((prev) =>
-                            prev.map((item, i) =>
-                              i === idx ? { ...item, rotationDelta: (item.rotationDelta + 90) % 360 } : item
-                            )
-                          )
-                        }
-                        className="min-h-[34px] rounded-lg bg-white border border-[#DCE5D9] flex items-center justify-center text-[#2F855A]"
-                        aria-label="Xoay 90 độ"
-                      >
-                        <RotateCw className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setOrgPages((prev) => prev.filter((_, i) => i !== idx))}
-                        className="min-h-[34px] rounded-lg bg-white border border-[#F3D2CA] flex items-center justify-center text-[#8C3B2B]"
-                        aria-label="Xóa trang"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+          {toolId === 'organize' && singlePdf && (() => {
+            const totalSlices = Math.max(1, Math.ceil(orgPages.length / THUMB_PAGE_SIZE));
+            const safeSlice = Math.min(thumbPageIndex, totalSlices - 1);
+            const sliceOffset = safeSlice * THUMB_PAGE_SIZE;
+            const visibleOrgPages = orgPages.slice(sliceOffset, sliceOffset + THUMB_PAGE_SIZE);
+            return (
+              <div className="bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="text-sm font-bold text-[#1C2420] tabular-nums">
+                    {singlePdf.name} · Còn {orgPages.length} trang
                   </div>
-                ))}
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!orgPagesHistory.canUndo}
+                      onClick={orgPagesHistory.undo}
+                      aria-label="Hoàn tác"
+                      title="Hoàn tác (Ctrl+Z)"
+                      className="min-h-[38px] min-w-[38px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
+                    >
+                      <Undo2 className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!orgPagesHistory.canRedo}
+                      onClick={orgPagesHistory.redo}
+                      aria-label="Làm lại"
+                      title="Làm lại (Ctrl+Y)"
+                      className="min-h-[38px] min-w-[38px] rounded-xl border border-[#DCE5D9] text-[#1C2420] hover:bg-[#EEF3EC] disabled:opacity-35 flex items-center justify-center"
+                    >
+                      <Redo2 className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="min-h-[38px] px-3 rounded-xl bg-[#EEF3EC] text-xs font-semibold"
+                    >
+                      Đổi tệp
+                    </button>
+                  </div>
+                </div>
+
+                {renderPageSliceControls(orgPages.length)}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+                  {visibleOrgPages.map((p, localIdx) => {
+                    const idx = sliceOffset + localIdx;
+                    const thumbUrl = thumbMap[p.pageNumber] || p.thumbnail;
+                    return (
+                      <div key={p.id} className="rounded-2xl border border-[#E2EAE0] p-2.5 bg-[#FAFBF9] space-y-2">
+                        <div className="aspect-[3/4] bg-white rounded-xl overflow-hidden flex items-center justify-center border border-[#EEF3EC]">
+                          {thumbUrl ? (
+                            <img
+                              src={thumbUrl}
+                              alt={`Trang ${p.pageNumber}`}
+                              style={{ transform: `rotate(${p.rotationDelta}deg)` }}
+                              className="max-w-full max-h-full object-contain transition-transform duration-150"
+                            />
+                          ) : (
+                            <span className="text-[11px] font-mono text-[#7E8D83]">Tr {p.pageNumber}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-[#56655C]">
+                          <span>VT {idx + 1}</span>
+                          <span>Gốc #{p.pageNumber}</span>
+                        </div>
+                        <div className="grid grid-cols-4 gap-1">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              setOrgPages((prev) => {
+                                const next = [...prev];
+                                [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                return next;
+                              })
+                            }
+                            className="min-h-[34px] rounded-lg bg-white border border-[#DCE5D9] disabled:opacity-35 flex items-center justify-center"
+                            aria-label="Sang trái"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5 -rotate-90" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === orgPages.length - 1}
+                            onClick={() =>
+                              setOrgPages((prev) => {
+                                const next = [...prev];
+                                [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                return next;
+                              })
+                            }
+                            className="min-h-[34px] rounded-lg bg-white border border-[#DCE5D9] disabled:opacity-35 flex items-center justify-center"
+                            aria-label="Sang phải"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5 -rotate-90" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOrgPages((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx ? { ...item, rotationDelta: (item.rotationDelta + 90) % 360 } : item
+                                )
+                              )
+                            }
+                            className="min-h-[34px] rounded-lg bg-white border border-[#DCE5D9] flex items-center justify-center text-[#2F855A]"
+                            aria-label="Xoay 90 độ"
+                          >
+                            <RotateCw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setOrgPages((prev) => prev.filter((_, i) => i !== idx))}
+                            className="min-h-[34px] rounded-lg bg-white border border-[#F3D2CA] flex items-center justify-center text-[#8C3B2B]"
+                            aria-label="Xóa trang"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* SIGN PDF */}
           {toolId === 'sign' && singlePdf && (
@@ -3480,28 +4237,50 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </div>
                 </div>
                 {singlePdf && singlePdf.pageCount > 1 && (
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-[#56655C]">Chọn trang PDF:</span>
-                    <div className="flex items-center gap-1.5">
+                  <div className="space-y-2 rounded-2xl bg-[#F7F9F5] border border-[#E2EAE0] p-2.5">
+                    <div className="grid grid-cols-2 gap-1.5">
                       <button
                         type="button"
-                        disabled={ocrPdfPage <= 1}
-                        onClick={() => setOcrPdfPage((p) => p - 1)}
-                        className="px-2.5 py-1 rounded-lg bg-[#EEF3EC] disabled:opacity-40"
+                        onClick={() => setOcrScope('single')}
+                        className={`min-h-[34px] rounded-xl text-xs font-semibold ${
+                          ocrScope === 'single' ? 'bg-[#1C2420] text-white' : 'bg-white border border-[#DCE5D9] text-[#1C2420]'
+                        }`}
                       >
-                        -
+                        Trang hiện tại (Tr {ocrPdfPage})
                       </button>
-                      <span className="font-mono tabular-nums">
-                        {ocrPdfPage}/{singlePdf.pageCount}
-                      </span>
                       <button
                         type="button"
-                        disabled={ocrPdfPage >= singlePdf.pageCount}
-                        onClick={() => setOcrPdfPage((p) => p + 1)}
-                        className="px-2.5 py-1 rounded-lg bg-[#EEF3EC] disabled:opacity-40"
+                        onClick={() => setOcrScope('all')}
+                        className={`min-h-[34px] rounded-xl text-xs font-semibold ${
+                          ocrScope === 'all' ? 'bg-[#2F855A] text-white' : 'bg-white border border-[#DCE5D9] text-[#1C2420]'
+                        }`}
                       >
-                        +
+                        Toàn bộ ({singlePdf.pageCount} trang)
                       </button>
+                    </div>
+                    <div className="flex items-center justify-between text-xs px-1">
+                      <span className="text-[#56655C]">Xem trước trang PDF:</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={ocrPdfPage <= 1}
+                          onClick={() => setOcrPdfPage((p) => p - 1)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-[#DCE5D9] disabled:opacity-40"
+                        >
+                          -
+                        </button>
+                        <span className="font-mono tabular-nums">
+                          {ocrPdfPage}/{singlePdf.pageCount}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={ocrPdfPage >= singlePdf.pageCount}
+                          onClick={() => setOcrPdfPage((p) => p + 1)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-[#DCE5D9] disabled:opacity-40"
+                        >
+                          +
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -3605,10 +4384,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
           {/* BOTTOM OF PAGE: EXPORT PDF BAR (Cuối trang là Xuất PDF) */}
           <div className="bg-white border border-[#2F855A]/35 rounded-3xl p-4 sm:p-5 space-y-3 shadow-xs">
-            {canChainNextPdf && (
+            {(canChainNextPdf || toolId === 'split' || toolId === 'extract-pages') && (
               <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                 <label className="text-xs font-bold text-[#56655C] whitespace-nowrap shrink-0">
-                  Tên tệp xuất PDF (tuỳ chọn):
+                  {toolId === 'split' && activeSplitGroups.length > 1
+                    ? 'Tiền tố tên các tệp tách (tuỳ chọn):'
+                    : 'Tên tệp xuất PDF (tuỳ chọn):'}
                 </label>
                 <input
                   type="text"
@@ -3616,8 +4397,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   onChange={(e) => setCustomExportName(e.target.value)}
                   placeholder={
                     singlePdf
-                      ? `${singlePdf.name.replace(/\.pdf$/i, '')}-${toolId}.pdf`
-                      : `PandaPDF-${toolId}.pdf`
+                      ? `${singlePdf.name.replace(/\.pdf$/i, '')}-${toolId}`
+                      : `PandaPDF-${toolId}`
                   }
                   className="flex-1 min-h-[40px] rounded-xl border border-[#DCE5D9] bg-[#FAFBF9] px-3 text-xs sm:text-sm font-semibold text-[#1C2420] focus:outline-none focus:border-[#2F855A]"
                 />
@@ -3653,6 +4434,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               >
                 {processing && !chainingToolId ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
+                ) : toolId === 'split' && activeSplitGroups.length > 1 ? (
+                  <Scissors className="w-4 h-4 shrink-0" />
                 ) : (
                   <Download className="w-4 h-4 shrink-0" />
                 )}
@@ -3660,13 +4443,17 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   {processing && !chainingToolId
                     ? `Đang xử lý${progress > 0 ? ` ${progress}%` : '...'}`
                     : toolId === 'ocr'
-                    ? 'Bắt đầu nhận diện chữ OCR'
+                    ? singlePdf && ocrScope === 'all' && singlePdf.pageCount > 1
+                      ? `Nhận diện toàn bộ ${singlePdf.pageCount} trang`
+                      : 'Bắt đầu nhận diện chữ OCR'
                     : toolId === 'pdf-to-images'
                     ? 'Xuất hình ảnh'
                     : toolId === 'extract-images'
                     ? 'Trích xuất hình ảnh'
+                    : toolId === 'split' && activeSplitGroups.length > 1
+                    ? `Tách thành ${activeSplitGroups.length} tệp PDF`
                     : toolId === 'extract-pages' && extractAsSeparateZip
-                    ? 'Xuất gói ZIP từng trang'
+                    ? `Xuất ${selectedPages.length || ''} tệp PDF riêng lẻ`
                     : toolId === 'protect'
                     ? 'Khóa & Xuất PDF'
                     : toolId === 'unlock'
@@ -3692,7 +4479,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
             </div>
             <div className="flex-1 text-center sm:text-left space-y-1 min-w-0">
               <div className="text-xs font-bold uppercase tracking-wide text-[#2F855A]">
-                Đã xuất tệp thành công
+                {exportedPdfs.length > 0
+                  ? `Đã tách thành ${exportedPdfs.length} tệp PDF thành công`
+                  : 'Đã xuất tệp thành công'}
               </div>
               <div className="text-base font-extrabold text-[#1C2420] truncate">{resultName}</div>
               <div className="text-xs text-[#56655C] font-mono tabular-nums">{resultMeta}</div>
@@ -3703,8 +4492,27 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   className="min-h-[44px] px-4 rounded-xl bg-[#2F855A] text-white text-xs font-bold hover:bg-[#246A47] inline-flex items-center gap-1.5"
                 >
                   <Download className="w-4 h-4" />
-                  <span>{exportedZip ? 'Tải trọn bộ (.ZIP)' : 'Tải lại PDF'}</span>
+                  <span>{exportedZip ? 'Tải tất cả (.ZIP)' : 'Tải lại PDF'}</span>
                 </button>
+                {exportedPdfs.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={savingAllSplitPdfs}
+                    onClick={handleSaveAllSplitPdfsToLibrary}
+                    className="min-h-[44px] px-4 rounded-xl bg-[#E6F4EC] border border-[#B8D7C4] text-[#246A47] text-xs font-bold hover:bg-[#D5ECDF] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    {savingAllSplitPdfs ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Save className="w-4 h-4 text-[#2F855A]" />
+                    )}
+                    <span>
+                      {savingAllSplitPdfs
+                        ? 'Đang lưu vào Thư viện...'
+                        : `Lưu cả ${exportedPdfs.length} tệp vào Thư viện`}
+                    </span>
+                  </button>
+                )}
                 {resultBlob && (
                   <>
                     {onOpenToolWithDoc && (
@@ -3745,6 +4553,88 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Individual Split / Extracted PDF Files List */}
+          {exportedPdfs.length > 0 && (
+            <div className="pt-4 border-t border-[#EEF3EC] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-extrabold uppercase tracking-wide text-[#246A47]">
+                  Danh sách {exportedPdfs.length} tệp PDF riêng lẻ
+                </span>
+                <span className="text-[11px] text-[#56655C]">
+                  Bấm tải từng tệp hoặc mở xem trực tiếp
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-[420px] overflow-y-auto pr-0.5">
+                {exportedPdfs.map((item, idx) => {
+                  const palette = SPLIT_GROUP_STYLES[idx % SPLIT_GROUP_STYLES.length];
+                  return (
+                    <div
+                      key={item.id}
+                      className="rounded-2xl border border-[#E2EAE0] bg-[#FAFBF9] p-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold shrink-0 ${palette.badge}`}>
+                            {item.label}
+                          </span>
+                          <span className="text-xs font-bold text-[#1C2420] truncate" title={item.filename}>
+                            {item.filename}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono tabular-nums text-[#56655C]">
+                          Trang {item.pageRange} · {item.pageCount} trang · {formatBytes(item.sizeBytes)}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPendingReview({
+                              blob: item.blob,
+                              filename: item.filename,
+                              extraNote: `Trang ${item.pageRange} · ${formatBytes(item.sizeBytes)}`,
+                            })
+                          }
+                          aria-label={`Xem ${item.filename}`}
+                          title="Xem tệp PDF"
+                          className="min-h-[36px] px-2.5 rounded-xl bg-white border border-[#DCE5D9] text-[#1C2420] text-xs font-semibold hover:bg-[#EEF3EC] inline-flex items-center gap-1"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-[#2F855A]" />
+                          <span className="hidden sm:inline">Xem</span>
+                        </button>
+                        {onOpenToolWithDoc && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleStudioChainNextTool(
+                                item.blob,
+                                item.filename,
+                                `Trang ${item.pageRange} · ${formatBytes(item.sizeBytes)}`
+                              )
+                            }
+                            aria-label={`Chuyển ${item.filename} sang công cụ khác`}
+                            title="Dùng tiếp với công cụ khác"
+                            className="min-h-[36px] px-2.5 rounded-xl bg-white border border-[#DCE5D9] text-[#246A47] text-xs font-semibold hover:bg-[#E6F4EC] inline-flex items-center"
+                          >
+                            <LayoutGrid className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => downloadBlob(item.blob, item.filename)}
+                          className="min-h-[36px] px-3 rounded-xl bg-[#2F855A] text-white text-xs font-bold hover:bg-[#246A47] inline-flex items-center gap-1"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Tải PDF</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {exportedImages.length > 0 && (
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3 pt-3 border-t border-[#EEF3EC]">

@@ -122,7 +122,8 @@ export async function exportStandaloneAppHtml(
       onProgress?.(tickerVal, 'Đang đóng gói mã nguồn & tài nguyên');
     }, 600);
     try {
-      const res = await fetch(`/pandapdf-standalone.html?_t=${Date.now()}`, {
+      const base = import.meta.env.BASE_URL || '/';
+      const res = await fetch(`${base}pandapdf-standalone.html?_t=${Date.now()}`, {
         cache: 'no-store',
         headers: {
           'Cache-Control': 'no-cache, no-store, must-revalidate',

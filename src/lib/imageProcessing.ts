@@ -445,7 +445,7 @@ export function detectDocumentCornersFromSource(
     return { corners: DEFAULT_CORNERS, detected: false, confidence: 0, sharpness: 0 };
   }
 
-  const maxSide = options?.maxSide ?? 220;
+  const maxSide = options?.maxSide ?? 280;
   const scale = Math.min(1, maxSide / Math.max(rawW, rawH));
   const w = Math.max(60, Math.round(rawW * scale));
   const h = Math.max(60, Math.round(rawH * scale));
@@ -500,9 +500,46 @@ export function detectDocumentCornersFromSource(
   const sharpness =
     lapCnt > 0 ? lapSq / lapCnt - (lapSum / lapCnt) * (lapSum / lapCnt) : 0;
 
+  // Stage 1B: Light 3x3 Gaussian denoise + Sobel directional gradient map BEFORE morphological closing.
+  // Preserves razor-thin 1-3px paper-on-paper contact shadows & sheet bevels that closing erases!
+  const smL = new Float32Array(n);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      smL[i] =
+        (luma[i - w - 1] +
+          luma[i - w] * 2 +
+          luma[i - w + 1] +
+          luma[i - 1] * 2 +
+          luma[i] * 4 +
+          luma[i + 1] * 2 +
+          luma[i + w - 1] +
+          luma[i + w] * 2 +
+          luma[i + w + 1]) *
+        0.0625;
+    }
+  }
+  const gradX = new Float32Array(n);
+  const gradY = new Float32Array(n);
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const i = row + x;
+      const gx =
+        (smL[i - w + 1] + smL[i + 1] * 2 + smL[i + w + 1] - (smL[i - w - 1] + smL[i - 1] * 2 + smL[i + w - 1])) *
+        0.25;
+      const gy =
+        (smL[i + w - 1] + smL[i + w] * 2 + smL[i + w + 1] - (smL[i - w - 1] + smL[i - w] * 2 + smL[i - w + 1])) *
+        0.25;
+      gradX[i] = gx;
+      gradY[i] = gy;
+    }
+  }
+
   // Stage 2: Text-Free Paper Background via Grayscale Morphological Closing
   // Erases printed text, table grids, and digit columns while preserving sheet surface steps.
-  const closeRad = Math.max(3, Math.min(5, Math.round(Math.min(w, h) / 26)));
+  const closeRad = Math.max(3, Math.min(5, Math.round(Math.min(w, h) / 36)));
   const bgL = morphCloseGray(luma, w, h, closeRad);
   const bgC = morphCloseGray(chroma, w, h, Math.max(2, closeRad - 1));
 
@@ -527,9 +564,9 @@ export function detectDocumentCornersFromSource(
   const baseL = baseCnt > 0 ? baseLSum / baseCnt : 200;
   const baseC = baseCnt > 0 ? baseCSum / baseCnt : 128;
 
-  // Stage 2B: Fast Center-Seeded Paper Envelope BFS (~0.2ms)
-  // Isolates pixels connected to the camera center with paper-like tone so dark mousepads,
-  // black keyboards, and distant desk borders can NEVER hijack sheet orientation or spans.
+  // Stage 2B: Fast Center-Seeded Paper Envelope BFS (~0.25ms) with Paper-on-Paper Crease Barrier
+  // Isolates the TOP sheet connected to center while stopping at both dark desk drops AND
+  // thin directional paper-on-paper shadow creases (prevents flooding onto underlying white sheets!).
   const paperMask = new Uint8Array(n);
   const bfsQueue = new Int32Array(n);
   let bfsHead = 0;
@@ -542,17 +579,21 @@ export function detectDocumentCornersFromSource(
     const cx = cur % w;
     const cy = (cur / w) | 0;
     const curL = bgL[cur];
-    const tryGrowMask = (ni: number) => {
+    const tryGrowMask = (ni: number, isHoriz: boolean) => {
       if (paperMask[ni]) return;
-      if (Math.abs(bgL[ni] - curL) > 8) return;
-      if (Math.abs(bgL[ni] - baseL) + Math.abs(bgC[ni] - baseC) * 1.25 > 48) return;
+      if (Math.abs(bgL[ni] - curL) > 7) return;
+      if (Math.abs(bgL[ni] - baseL) + Math.abs(bgC[ni] - baseC) * 1.25 > 44) return;
+      // Paper-on-paper crease barrier: stop flooding across a clean directional edge shadow
+      const gPerp = isHoriz ? Math.abs(gradX[ni]) : Math.abs(gradY[ni]);
+      const gTang = isHoriz ? Math.abs(gradY[ni]) : Math.abs(gradX[ni]);
+      if (gPerp >= 6.5 && gPerp > gTang * 1.65 && smL[ni] < curL - 4.0) return;
       paperMask[ni] = 1;
       bfsQueue[bfsTail++] = ni;
     };
-    if (cx > 1) tryGrowMask(cur - 1);
-    if (cx < w - 2) tryGrowMask(cur + 1);
-    if (cy > 1) tryGrowMask(cur - w);
-    if (cy < h - 2) tryGrowMask(cur + w);
+    if (cx > 1) tryGrowMask(cur - 1, true);
+    if (cx < w - 2) tryGrowMask(cur + 1, true);
+    if (cy > 1) tryGrowMask(cur - w, false);
+    if (cy < h - 2) tryGrowMask(cur + w, false);
   }
   const useMask = bfsTail >= n * 0.04;
   const halfPi = Math.PI * 0.5;
@@ -561,8 +602,9 @@ export function detectDocumentCornersFromSource(
   interface ScoredSideLine extends OrientedLine {
     signedStep: number;
     inPaperRatio: number;
+    creaseSupport: number; // 0..1 continuous low-clutter paper-on-paper edge/shadow strength
   }
-  const STEPS = 21;
+  const STEPS = 29;
   const rawInArr = new Float32Array(STEPS);
   const rawMidArr = new Float32Array(STEPS);
   const rawOutArr = new Float32Array(STEPS);
@@ -571,6 +613,8 @@ export function detectDocumentCornersFromSource(
   const bgOutArr = new Float32Array(STEPS);
   const bgCInArr = new Float32Array(STEPS);
   const cStepArr = new Float32Array(STEPS);
+  const normGradArr = new Float32Array(STEPS);
+  const tangGradArr = new Float32Array(STEPS);
   const validArr = new Uint8Array(STEPS);
 
   const evalLine = (
@@ -606,39 +650,52 @@ export function detectDocumentCornersFromSource(
 
       const in1X = Math.max(0, Math.min(w - 1, Math.round(px - nx * 2)));
       const in1Y = Math.max(0, Math.min(h - 1, Math.round(py - ny * 2)));
-      const in2X = Math.max(0, Math.min(w - 1, Math.round(px - nx * 3)));
-      const in2Y = Math.max(0, Math.min(h - 1, Math.round(py - ny * 3)));
+      const in2X = Math.max(0, Math.min(w - 1, Math.round(px - nx * 4)));
+      const in2Y = Math.max(0, Math.min(h - 1, Math.round(py - ny * 4)));
       const out1X = Math.max(0, Math.min(w - 1, Math.round(px + nx * 2)));
       const out1Y = Math.max(0, Math.min(h - 1, Math.round(py + ny * 2)));
-      const out2X = Math.max(0, Math.min(w - 1, Math.round(px + nx * 3)));
-      const out2Y = Math.max(0, Math.min(h - 1, Math.round(py + ny * 3)));
+      const out2X = Math.max(0, Math.min(w - 1, Math.round(px + nx * 4)));
+      const out2Y = Math.max(0, Math.min(h - 1, Math.round(py + ny * 4)));
       const m1X = Math.max(0, Math.min(w - 1, Math.round(px - nx)));
       const m1Y = Math.max(0, Math.min(h - 1, Math.round(py - ny)));
       const p1X = Math.max(0, Math.min(w - 1, Math.round(px + nx)));
       const p1Y = Math.max(0, Math.min(h - 1, Math.round(py + ny)));
 
+      const iCur = py * w + px;
       const iIn1 = in1Y * w + in1X;
       const iIn2 = in2Y * w + in2X;
       const iOut1 = out1Y * w + out1X;
       const iOut2 = out2Y * w + out2X;
+      const iM1 = m1Y * w + m1X;
+      const iP1 = p1Y * w + p1X;
 
       // Symmetric inward/outward paper background (zero artificial bias on internal text lines)
       const lIn1 = bgL[iIn1];
       const lIn2 = bgL[iIn2];
       bgInArr[k] = (lIn1 + lIn2) * 0.5;
-      bgInMaxArr[k] = lIn1 > lIn2 ? lIn1 : lIn2; // resilient to perforated spiral holes near edge
+      bgInMaxArr[k] = lIn1 > lIn2 ? lIn1 : lIn2;
       bgCInArr[k] = (bgC[iIn1] + bgC[iIn2]) * 0.5;
       bgOutArr[k] = (bgL[iOut1] + bgL[iOut2]) * 0.5;
       cStepArr[k] = Math.abs(bgC[iIn2] - bgC[iOut2]);
-      rawInArr[k] = luma[iIn1];
-      rawOutArr[k] = luma[iOut1];
-      const curL = luma[py * w + px];
-      const m1L = luma[m1Y * w + m1X];
-      const p1L = luma[p1Y * w + p1X];
+
+      // Smoothed raw luma for multi-width paper-on-paper shadow valley detection
+      rawInArr[k] = (smL[iIn1] + smL[iIn2]) * 0.5;
+      rawOutArr[k] = (smL[iOut1] + smL[iOut2]) * 0.5;
+      const curL = smL[iCur];
+      const m1L = smL[iM1];
+      const p1L = smL[iP1];
       rawMidArr[k] = curL < m1L ? (curL < p1L ? curL : p1L) : m1L < p1L ? m1L : p1L;
+
+      // Directional Sobel projection: straight paper edges have high normal gradient & LOW tangential clutter
+      // (printed characters have high tangential gradient, separating true sheet edges from text rows!)
+      const nG0 = Math.abs(gradX[iCur] * nx + gradY[iCur] * ny);
+      const nGm = Math.abs(gradX[iM1] * nx + gradY[iM1] * ny);
+      const nGp = Math.abs(gradX[iP1] * nx + gradY[iP1] * ny);
+      normGradArr[k] = nG0 > nGm ? (nG0 > nGp ? nG0 : nGp) : nGm > nGp ? nGm : nGp;
+      tangGradArr[k] = Math.abs(gradX[iCur] * tx + gradY[iCur] * ty);
     }
 
-    if (valid < 9) {
+    if (valid < 11) {
       return {
         nx,
         ny,
@@ -648,6 +705,7 @@ export function detectDocumentCornersFromSource(
         surfaceStep: 0,
         signedStep: 0,
         inPaperRatio: 0,
+        creaseSupport: 0,
         tilt: tiltRad,
       };
     }
@@ -658,19 +716,29 @@ export function detectDocumentCornersFromSource(
     let bgSignedSum = 0;
     let cStepSum = 0;
     let inPaperHits = 0;
+    let creaseHits = 0;
+    let creaseSum = 0;
+    let curRun = 0;
+    let maxRun = 0;
 
     for (let k = 0; k < STEPS; k++) {
-      if (!validArr[k]) continue;
+      if (!validArr[k]) {
+        curRun = 0;
+        continue;
+      }
       const bgIn = bgInArr[k];
       const bgOut = bgOutArr[k];
       const bgStep = bgIn - bgOut;
       const absBg = Math.abs(bgStep);
 
-      // INSIDE-MUST-BE-PAPER CONSTRAINT:
-      // Every valid document edge MUST have paper-toned surface on its inward side (toward center).
-      // Mousepad / desk / keyboard borders have dark/foreign inward pixels -> inPaperW = 0!
-      const inToneErr = Math.abs(bgInMaxArr[k] - baseL) + Math.abs(bgCInArr[k] - baseC) * 1.35;
-      const inPaperW = inToneErr <= 38 ? 1.0 : inToneErr >= 64 ? 0.0 : (64 - inToneErr) / 26;
+      // INSIDE-MUST-BE-PAPER CONSTRAINT (Shadow-Tolerant):
+      // Phone/hand shadows darken paper luminance by up to 40-45% while keeping chromaticity neutral,
+      // whereas wooden/colored desks shift chroma strongly. Weight downward luma softly (0.50) and chroma strictly (1.45).
+      const dL = bgInMaxArr[k] - baseL;
+      const lumaErr = dL < 0 ? -dL * 0.5 : dL;
+      const chromaErr = Math.abs(bgCInArr[k] - baseC) * 1.45;
+      const inToneErr = lumaErr + chromaErr;
+      const inPaperW = inToneErr <= 44 ? 1.0 : inToneErr >= 72 ? 0.0 : (72 - inToneErr) / 28;
       if (inPaperW >= 0.45) inPaperHits++;
 
       bgSignedSum += bgStep * inPaperW;
@@ -683,31 +751,76 @@ export function detectDocumentCornersFromSource(
       const smMid = (rawMidArr[k0] + rawMidArr[k] * 2 + rawMidArr[k2]) * 0.25;
       const smOut = (rawOutArr[k0] + rawOutArr[k] * 2 + rawOutArr[k2]) * 0.25;
       const smValley = (smIn < smOut ? smIn : smOut) - smMid;
+      const smMicroStep = Math.abs(smIn - smOut);
+
+      // Directional straightness filter: paper edges are smooth along tangent, text strokes are noisy
+      const nG = (normGradArr[k0] + normGradArr[k] * 2 + normGradArr[k2]) * 0.25;
+      const tG = (tangGradArr[k0] + tangGradArr[k] * 2 + tangGradArr[k2]) * 0.25;
+      const straightness = nG > 1.5 ? Math.max(0, 1 - (tG / (nG + 1.5)) * 1.15) : 0;
 
       let sc = 0;
-      // 1) Bidirectional text-free paper-background surface step (saturated -> immune to black keyboards)
-      if (absBg >= 3.0) {
-        sc = Math.min(1.0, (absBg - 1.5) / 14);
+      // 1) Bidirectional text-free paper-background surface step
+      if (absBg >= 2.8) {
+        sc = Math.min(1.0, (absBg - 1.4) / 14);
       }
-      // 2) Chromaticity tint step (cool white paper vs warm cream desk/blueprint)
-      if (cStepArr[k] >= 3.8) {
-        const csVal = Math.min(0.88, (cStepArr[k] - 2.3) / 11);
+      // 2) Chromaticity tint step (cool white paper vs warm cream desk/sheet)
+      if (cStepArr[k] >= 3.4) {
+        const csVal = Math.min(0.9, (cStepArr[k] - 2.0) / 10.5);
         if (csVal > sc) sc = csVal;
       }
-      // 3) Smooth continuous paper-on-paper contact shadow valley
-      if (bgIn >= baseL - 44 && bgOut >= baseL - 62 && smValley >= 3.2 && smValley <= 34) {
-        const vs = Math.min(0.85, (smValley - 2.2) / 10.5);
-        if (vs > sc) sc = vs;
+
+      // 3) Paper-on-Paper Directional Contact Shadow & Hairline Edge Detector (Shadow-Tolerant, Text-Immune):
+      // Works even when BOTH sides are bright white sheets OR darkened under a 40% phone shadow,
+      // while strictly rejecting printed text rows & text-block margins!
+      let creaseSc = 0;
+      const bothPaperLike =
+        bgIn >= Math.max(68, baseL * 0.45) &&
+        bgOut >= Math.max(58, baseL * 0.4) &&
+        Math.abs(bgCInArr[k] - baseC) <= 22 &&
+        cStepArr[k] <= 24;
+      // Both sides adjacent to a real paper-on-paper edge must be clean paper margins (not dark printed text!)
+      const inIsCleanPaper = bgIn - smIn <= 15;
+      const outIsCleanPaper = bgOut - smOut <= 15;
+      // Paper contact shadow is gray (never jet-black printed ink < 46% of local paper brightness)
+      const isShadowNotInk = smMid >= bgIn * 0.46;
+      // Straight paper shadow varies smoothly along the border, whereas broken text words jump sharply
+      const midJitter =
+        Math.abs(rawMidArr[k] - rawMidArr[k0]) + Math.abs(rawMidArr[k] - rawMidArr[k2]);
+      const smoothAlongEdge = midJitter <= 22;
+
+      if (bothPaperLike && inIsCleanPaper && outIsCleanPaper && isShadowNotInk && smoothAlongEdge) {
+        // 3a) Smooth dark contact-shadow valley between two stacked clean sheets
+        if (smValley >= 1.8 && smValley <= 48) {
+          const vs = Math.min(0.98, (smValley - 1.1) / 7.2) * (0.48 + 0.52 * straightness);
+          if (vs > creaseSc) creaseSc = vs;
+        }
+        // 3b) Clean straight step between two stacked sheets (uses TEXT-FREE bgL step, never text-margin!)
+        if (absBg >= 3.2 && nG >= 2.8 && straightness >= 0.45) {
+          const gs = Math.min(0.96, (Math.max(absBg, nG) - 2.0) / 11.0) * straightness;
+          if (gs > creaseSc) creaseSc = gs;
+        }
       }
+
+      if (creaseSc > sc) sc = creaseSc;
 
       // Gate edge evidence strictly by inward paper validity
       sc *= inPaperW;
+      const gatedCrease = creaseSc * inPaperW;
+
+      if (gatedCrease >= 0.18) {
+        creaseHits++;
+        creaseSum += gatedCrease;
+      }
 
       if (sc >= 0.16) {
         sumSc += sc;
+        curRun++;
+        if (curRun > maxRun) maxRun = curRun;
         // Rounded-corner friendly cap zones: inset slightly from extreme corners
-        if (k >= 1 && k <= 4) startCap++;
-        if (k >= STEPS - 5 && k <= STEPS - 2) endCap++;
+        if (k >= 1 && k <= 6) startCap++;
+        if (k >= STEPS - 7 && k <= STEPS - 2) endCap++;
+      } else {
+        curRun = 0;
       }
     }
 
@@ -722,6 +835,7 @@ export function detectDocumentCornersFromSource(
         surfaceStep: 0,
         signedStep: 0,
         inPaperRatio,
+        creaseSupport: 0,
         tilt: tiltRad,
       };
     }
@@ -731,9 +845,28 @@ export function detectDocumentCornersFromSource(
     const consistentBgStep = Math.abs(signedStep);
     const avgCStep = cStepSum / valid;
     const surfaceStep = Math.max(consistentBgStep, avgCStep * 0.9);
+    const runRatio = maxRun / valid;
+
+    // Require high continuity + cap coverage for paper-on-paper crease to count as a real sheet edge
+    // (rejects short internal text rows or dashed table lines!)
+    const capOk = startCap >= 2 && endCap >= 2;
+    const rawCreaseRatio = creaseHits / valid;
+    const creaseSupport =
+      capOk && rawCreaseRatio >= 0.46 && runRatio >= 0.36
+        ? Math.min(1, (creaseSum / valid) * (0.85 + 0.5 * runRatio))
+        : 0;
+
+    const effectiveStep = Math.max(surfaceStep, creaseSupport * 11.5);
     const capMul =
-      startCap >= 2 && endCap >= 2 ? 1.4 : startCap >= 1 && endCap >= 1 ? 0.98 : 0.28;
-    const surfMul = surfaceStep >= 3.2 ? 1.28 : surfaceStep >= 1.8 ? 1.0 : 0.62;
+      startCap >= 3 && endCap >= 3
+        ? 1.42
+        : startCap >= 2 && endCap >= 2
+        ? 1.24
+        : startCap >= 1 && endCap >= 1
+        ? 0.9
+        : 0.24;
+    const surfMul = effectiveStep >= 3.2 ? 1.28 : effectiveStep >= 1.8 ? 1.04 : 0.62;
+    const contMul = 0.82 + 0.32 * Math.min(1, runRatio * 1.4);
     const paperMul = 0.55 + 0.45 * inPaperRatio;
 
     return {
@@ -741,17 +874,18 @@ export function detectDocumentCornersFromSource(
       ny,
       rho,
       d,
-      score: meanSc * capMul * surfMul * paperMul,
+      score: meanSc * capMul * surfMul * contMul * paperMul,
       surfaceStep,
       signedStep,
       inPaperRatio,
+      creaseSupport,
       tilt: tiltRad,
     };
   };
 
   // Coarse-to-fine side scanner with configurable angular range
   const defaultCoarseTilts = [-0.085, 0, 0.085];
-  const anchorCoarseTilts = [-0.24, -0.12, 0, 0.12, 0.24]; // ±13.8° coarse + ±3.4° fine = ±17.2° phone-parallel window
+  const anchorCoarseTilts = [-0.24, -0.16, -0.08, 0, 0.08, 0.16, 0.24]; // 4.6° step catches thin tilted paper-on-paper rims cleanly
   const scanSide = (
     ax: number,
     ay: number,
@@ -774,6 +908,7 @@ export function detectDocumentCornersFromSource(
         surfaceStep: 0,
         signedStep: 0,
         inPaperRatio: 0,
+        creaseSupport: 0,
         tilt: 0,
       };
       for (let t = 0; t < coarseTiltsArr.length; t++) {
@@ -800,7 +935,7 @@ export function detectDocumentCornersFromSource(
       const pk = coarsePeaks[i];
       if (topCoarse.every((c) => Math.abs(c.d - pk.d) >= 4)) {
         topCoarse.push(pk);
-        if (topCoarse.length >= 4) break;
+        if (topCoarse.length >= 5) break;
       }
     }
 
@@ -820,7 +955,7 @@ export function detectDocumentCornersFromSource(
     }
 
     refined.sort((a, b) => b.score - a.score);
-    return refined.slice(0, 4);
+    return refined.slice(0, 5);
   };
 
   // Measure the physical paper endpoints [uNeg, uPos] along an Anchor Edge's tangent from seed's orthogonal foot
@@ -850,17 +985,21 @@ export function detectDocumentCornersFromSource(
         const outY = Math.max(0, Math.min(h - 1, Math.round(py + ny * 2.5)));
         const iIn = inY * w + inX;
         const iOut = outY * w + outX;
+        const iCur = py * w + px;
 
-        const inToneErr = Math.abs(bgL[iIn] - baseL) + Math.abs(bgC[iIn] - baseC) * 1.3;
+        const dLWalk = bgL[iIn] - baseL;
+        const inToneErr = (dLWalk < 0 ? -dLWalk * 0.5 : dLWalk) + Math.abs(bgC[iIn] - baseC) * 1.4;
         const absBg = Math.abs(bgL[iIn] - bgL[iOut]);
         const cStep = Math.abs(bgC[iIn] - bgC[iOut]);
-        const rawIn = luma[iIn];
-        const rawOut = luma[iOut];
-        const rawMid = luma[py * w + px];
+        const rawIn = smL[iIn];
+        const rawOut = smL[iOut];
+        const rawMid = smL[iCur];
         const valley = (rawIn < rawOut ? rawIn : rawOut) - rawMid;
+        const nG = Math.abs(gradX[iCur] * nx + gradY[iCur] * ny);
 
-        const isPaperIn = inToneErr <= 52;
-        const hasEdge = absBg >= 2.6 || cStep >= 3.4 || (valley >= 3.0 && valley <= 34);
+        const isPaperIn = inToneErr <= 58;
+        const hasEdge =
+          absBg >= 2.4 || cStep >= 3.2 || (valley >= 2.0 && valley <= 40) || nG >= 3.8;
         if (isPaperIn && hasEdge) {
           lastGood = u;
           misses = 0;
@@ -893,7 +1032,7 @@ export function detectDocumentCornersFromSource(
   };
 
   // Strict 5x5 Interior + Inner-Border-Strip Purity Evaluator:
-  // Rejects quads that enclose slabs of dark desk/mousepad/keyboard inside any edge band!
+  // Rejects quads that enclose slabs of dark desk/mousepad/keyboard while tolerating natural phone shadows on paper!
   const evaluateQuadPurity = (
     q: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]
   ): { meanPurity: number; badFrac: number; edgeBandBadMax: number } => {
@@ -925,9 +1064,10 @@ export function detectDocumentCornersFromSource(
         );
         if (ix >= 0 && ix < w && iy >= 0 && iy < h) {
           const idx = iy * w + ix;
-          const dTone = Math.abs(bgL[idx] - baseL) + Math.abs(bgC[idx] - baseC) * 1.3;
-          purSum += Math.max(0, 1 - dTone / 46);
-          const isBad = dTone > 54 ? 1 : 0;
+          const dLP = bgL[idx] - baseL;
+          const dTone = (dLP < 0 ? -dLP * 0.5 : dLP) + Math.abs(bgC[idx] - baseC) * 1.4;
+          purSum += Math.max(0, 1 - dTone / 52);
+          const isBad = dTone > 60 ? 1 : 0;
           badCnt += isBad;
           totalCnt++;
           if (gy === 0 && gx >= 1 && gx <= G - 2) topBad += isBad;
@@ -950,21 +1090,24 @@ export function detectDocumentCornersFromSource(
   ): number => evaluateQuadPurity(q).meanPurity;
 
   // Smart proportional first-enclosure skip check:
-  // Keeps top-sheet priority on white-on-white stacks while ignoring internal dark-text-to-margin drops.
+  // Strongly prefers the TOP sheet when stacked on other white sheets (both surface steps AND continuous creases!)
+  // while ignoring internal dark-text-to-margin drops.
   const hasCloserRealSheetEdge = (
     candidates: ScoredSideLine[],
     outer: ScoredSideLine,
     minStep: number,
     scoreFrac: number
   ): boolean => {
-    const reqStep = Math.max(minStep, Math.min(20, outer.surfaceStep) * 0.35);
-    return candidates.some(
-      (p) =>
-        p.d < outer.d - 4 &&
-        p.surfaceStep >= reqStep &&
-        p.score >= Math.max(0.48, outer.score * scoreFrac) &&
-        !(p.signedStep < -5.5 && outer.signedStep > 20)
-    );
+    const reqStep = Math.max(minStep, Math.min(20, outer.surfaceStep) * 0.3);
+    return candidates.some((p) => {
+      if (p.d >= outer.d - 4) return false;
+      if (p.signedStep < -5.5 && outer.signedStep > 20) return false;
+      const strongStep =
+        p.surfaceStep >= reqStep && p.score >= Math.max(0.42, outer.score * scoreFrac);
+      const strongPaperCrease =
+        p.creaseSupport >= 0.36 && p.score >= Math.max(0.36, outer.score * 0.34);
+      return strongStep || strongPaperCrease;
+    });
   };
 
   // Sub-sample paperMask points once to project tight initial spans for each candidate orientation
@@ -1061,18 +1204,19 @@ export function detectDocumentCornersFromSource(
             if (badFrac > 0.35 || edgeBandBadMax > 0.7) continue;
 
             const sideAvg =
-              (Math.min(1.65, lt.score) +
-                Math.min(1.65, lb.score) +
-                Math.min(1.65, ll.score) +
-                Math.min(1.65, lr.score)) *
+              (Math.min(1.75, lt.score) +
+                Math.min(1.75, lb.score) +
+                Math.min(1.75, ll.score) +
+                Math.min(1.75, lr.score)) *
               0.25;
             const minSide = Math.min(lt.score, lb.score, ll.score, lr.score);
+            // Give equal first-class credit to both high-contrast desk edges AND continuous paper-on-paper creases
             const realSurfSides =
-              (lt.surfaceStep >= 3.0 ? 1 : 0) +
-              (lb.surfaceStep >= 3.0 ? 1 : 0) +
-              (ll.surfaceStep >= 3.0 ? 1 : 0) +
-              (lr.surfaceStep >= 3.0 ? 1 : 0);
-            const surfBonus = realSurfSides * 0.14;
+              (lt.surfaceStep >= 3.0 || lt.creaseSupport >= 0.36 ? 1 : 0) +
+              (lb.surfaceStep >= 3.0 || lb.creaseSupport >= 0.36 ? 1 : 0) +
+              (ll.surfaceStep >= 3.0 || ll.creaseSupport >= 0.36 ? 1 : 0) +
+              (lr.surfaceStep >= 3.0 || lr.creaseSupport >= 0.36 ? 1 : 0);
+            const surfBonus = realSurfSides * 0.15;
             const framingBonus =
               ar < 0.22
                 ? ar * 0.75
@@ -1080,11 +1224,12 @@ export function detectDocumentCornersFromSource(
                 ? 0.165
                 : Math.max(0, 0.165 - (ar - 0.72) * 0.65);
 
+            // Decisive skip penalty: outer stack/desk border cannot outscore a closer real top-sheet edge!
             let skipPen = 0;
-            if (hasCloserRealSheetEdge(leftCands, ll, 4.0, 0.65)) skipPen += 0.36;
-            if (hasCloserRealSheetEdge(rightCands, lr, 4.0, 0.65)) skipPen += 0.36;
-            if (hasCloserRealSheetEdge(topCands, lt, 5.0, 0.7)) skipPen += 0.36;
-            if (hasCloserRealSheetEdge(botCands, lb, 5.0, 0.7)) skipPen += 0.36;
+            if (hasCloserRealSheetEdge(leftCands, ll, 3.6, 0.58)) skipPen += 0.85;
+            if (hasCloserRealSheetEdge(rightCands, lr, 3.6, 0.58)) skipPen += 0.85;
+            if (hasCloserRealSheetEdge(topCands, lt, 4.0, 0.62)) skipPen += 0.85;
+            if (hasCloserRealSheetEdge(botCands, lb, 4.0, 0.62)) skipPen += 0.85;
 
             const bgPen = badFrac * 2.1 + Math.max(0, edgeBandBadMax - 0.2) * 1.5;
 
@@ -1193,8 +1338,11 @@ export function detectDocumentCornersFromSource(
       if (ln.score < 0.42) continue;
       // Closer to parallel with phone border = stronger anchor authority
       const phoneAlignMul = 1 + 0.24 * Math.max(0, 1 - Math.abs(ln.tilt) / 0.35);
-      const surfFactor = ln.surfaceStep >= 3.2 ? 1.18 : 0.85;
-      const anchorScore = ln.score * phoneAlignMul * surfFactor;
+      const surfFactor = ln.surfaceStep >= 3.2 || ln.creaseSupport >= 0.36 ? 1.18 : 0.85;
+      // Prefer innermost real top-sheet edge as Anchor so measureAnchorExtent measures the TOP sheet, not the stack below!
+      const isOuterSkipped = hasCloserRealSheetEdge(cands, ln, 3.6, 0.48);
+      const innerMul = isOuterSkipped ? 0.55 : 1.0;
+      const anchorScore = ln.score * phoneAlignMul * surfFactor * innerMul;
       const cand: AnchorCandidate = {
         side: spec.side,
         line: ln,
@@ -1241,7 +1389,11 @@ export function detectDocumentCornersFromSource(
       0.04,
       0.02
     );
-    const oppAnchor = oppCands.find((p) => p.surfaceStep >= 3.0) || oppCands[0];
+    // Pick the innermost strong real sheet edge as opposite anchor (not an outer underlying sheet!)
+    const realOppCands = oppCands
+      .filter((p) => (p.surfaceStep >= 3.0 || p.creaseSupport >= 0.36) && p.score >= 0.42)
+      .sort((a, b) => a.d - b.d);
+    const oppAnchor = realOppCands[0] || oppCands[0];
     const estOppD = oppAnchor
       ? oppAnchor.d
       : anc.side === 'T' || anc.side === 'B'
@@ -1277,13 +1429,13 @@ export function detectDocumentCornersFromSource(
     );
 
     // 4) If Opposite side was initially weak, refine it tightly between the crisp perpendicular pair
-    const oppWeak = !oppAnchor || oppAnchor.surfaceStep < 3.5;
+    const oppWeak = !oppAnchor || (oppAnchor.surfaceStep < 3.5 && oppAnchor.creaseSupport < 0.45);
     if (
       oppWeak &&
       pPlusCands[0] &&
       pMinusCands[0] &&
-      pPlusCands[0].surfaceStep >= 3.0 &&
-      pMinusCands[0].surfaceStep >= 3.0
+      (pPlusCands[0].surfaceStep >= 3.0 || pPlusCands[0].creaseSupport >= 0.42) &&
+      (pMinusCands[0].surfaceStep >= 3.0 || pMinusCands[0].creaseSupport >= 0.42)
     ) {
       const refOpp = scanSide(
         -anx,
@@ -1511,8 +1663,10 @@ export function detectDocumentCornersFromSource(
 
       const topP = scanSide(-u1x, -u1y, dMinAxis, maxT, initSpanL, initSpanR);
       const botP = scanSide(u1x, u1y, dMinAxis, maxB, initSpanL, initSpanR);
-      const topAnchor = topP.find((p) => p.surfaceStep >= 3) || topP[0];
-      const botAnchor = botP.find((p) => p.surfaceStep >= 3) || botP[0];
+      const topAnchor =
+        topP.find((p) => p.surfaceStep >= 3 || p.creaseSupport >= 0.42) || topP[0];
+      const botAnchor =
+        botP.find((p) => p.surfaceStep >= 3 || p.creaseSupport >= 0.42) || botP[0];
       const estTop = topAnchor ? -topAnchor.d * 0.92 : initSpanT;
       const estBot = botAnchor ? botAnchor.d * 0.92 : initSpanB;
 
@@ -1525,8 +1679,8 @@ export function detectDocumentCornersFromSource(
         const estLeft = -leftP[0].d * 0.92;
         const estRight = rightP[0].d * 0.92;
         const spanDiff = Math.abs(estLeft - initSpanL) + Math.abs(estRight - initSpanR);
-        const topWeak = !topAnchor || topAnchor.surfaceStep < 4;
-        const botWeak = !botAnchor || botAnchor.surfaceStep < 4;
+        const topWeak = !topAnchor || (topAnchor.surfaceStep < 4 && topAnchor.creaseSupport < 0.45);
+        const botWeak = !botAnchor || (botAnchor.surfaceStep < 4 && botAnchor.creaseSupport < 0.45);
         if (spanDiff > w * 0.12 || topWeak || botWeak) {
           const refT = scanSide(-u1x, -u1y, dMinAxis, maxT, estLeft, estRight);
           const refB = scanSide(u1x, u1y, dMinAxis, maxB, estLeft, estRight);
@@ -1685,6 +1839,122 @@ export function detectDocumentCornersFromSource(
     return { corners: DEFAULT_CORNERS, detected: false, confidence: 0, sharpness };
   }
 
+  // Stage 6: Sub-Pixel ±3px Physical Edge Polish
+  // Snaps each of the 4 sides tightly onto the exact peak gradient / paper-on-paper shadow crease
+  // so no thin desk strip or underlying sheet border leaks into the warped scan!
+  const sampleBilinearF = (arr: Float32Array, px: number, py: number): number => {
+    const cx = Math.max(0, Math.min(w - 1.001, px));
+    const cy = Math.max(0, Math.min(h - 1.001, py));
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const i00 = y0 * w + x0;
+    return (
+      arr[i00] * (1 - fx) * (1 - fy) +
+      arr[i00 + 1] * fx * (1 - fy) +
+      arr[i00 + w] * (1 - fx) * fy +
+      arr[i00 + w + 1] * fx * fy
+    );
+  };
+
+  const qCx = (bestQuad[0].x + bestQuad[1].x + bestQuad[2].x + bestQuad[3].x) * 0.25 * w;
+  const qCy = (bestQuad[0].y + bestQuad[1].y + bestQuad[2].y + bestQuad[3].y) * 0.25 * h;
+  const sideLines: Array<{ nx: number; ny: number; c: number }> = [];
+  for (let s = 0; s < 4; s++) {
+    const p0 = bestQuad[s];
+    const p1 = bestQuad[(s + 1) % 4];
+    const x0 = p0.x * w;
+    const y0 = p0.y * h;
+    const x1 = p1.x * w;
+    const y1 = p1.y * h;
+    const len = Math.max(1, Math.hypot(x1 - x0, y1 - y0));
+    let nx = -(y1 - y0) / len;
+    let ny = (x1 - x0) / len;
+    // Ensure (nx, ny) points OUTWARD from quad center
+    if (nx * ((x0 + x1) * 0.5 - qCx) + ny * ((y0 + y1) * 0.5 - qCy) < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    const tx = -ny;
+    const ty = nx;
+    const baseC = nx * x0 + ny * y0;
+
+    let bestDelta = 0;
+    let bestEdgeVal = -1e9;
+    const SAMPLES = 19;
+    for (let dStep = -6; dStep <= 6; dStep++) {
+      const delta = dStep * 0.5;
+      let acc = 0;
+      let cnt = 0;
+      for (let k = 0; k < SAMPLES; k++) {
+        const t = 0.08 + (0.84 * k) / (SAMPLES - 1);
+        const px = x0 + (x1 - x0) * t + nx * delta;
+        const py = y0 + (y1 - y0) * t + ny * delta;
+        if (px < 3 || px >= w - 3 || py < 3 || py >= h - 3) continue;
+        const gx = sampleBilinearF(gradX, px, py);
+        const gy = sampleBilinearF(gradY, px, py);
+        const gNorm = Math.abs(gx * nx + gy * ny);
+        const gTang = Math.abs(gx * tx + gy * ty);
+        const midL = sampleBilinearF(smL, px, py);
+        const inL = sampleBilinearF(smL, px - nx * 2.2, py - ny * 2.2);
+        const outL = sampleBilinearF(smL, px + nx * 2.2, py + ny * 2.2);
+        const valley = Math.max(0, Math.min(inL, outL) - midL);
+        const stepL = Math.max(0, inL - outL) * 0.45;
+        const local = Math.max(0, gNorm - gTang * 0.42) + valley * 1.15 + stepL;
+        acc += Math.min(28, local);
+        cnt++;
+      }
+      if (cnt >= 8) {
+        // Gentle anchor prior so we only nudge when a clearly crisper physical edge is nearby
+        const val = acc / cnt - Math.abs(delta) * 0.55;
+        if (val > bestEdgeVal) {
+          bestEdgeVal = val;
+          bestDelta = delta;
+        }
+      }
+    }
+    sideLines.push({ nx, ny, c: baseC + bestDelta });
+  }
+
+  const intersectSide = (
+    a: { nx: number; ny: number; c: number },
+    b: { nx: number; ny: number; c: number }
+  ): CornerPoint | null => {
+    const det = a.nx * b.ny - a.ny * b.nx;
+    if (Math.abs(det) < 1e-4) return null;
+    const ix = (a.c * b.ny - a.ny * b.c) / det;
+    const iy = (a.nx * b.c - a.c * b.nx) / det;
+    if (!Number.isFinite(ix) || !Number.isFinite(iy)) return null;
+    return {
+      x: Math.max(0.002, Math.min(0.998, ix / w)),
+      y: Math.max(0.002, Math.min(0.998, iy / h)),
+    };
+  };
+
+  // Sides: 0=top(TL->TR), 1=right(TR->BR), 2=bottom(BR->BL), 3=left(BL->TL)
+  const pTL = intersectSide(sideLines[0], sideLines[3]);
+  const pTR = intersectSide(sideLines[0], sideLines[1]);
+  const pBR = intersectSide(sideLines[2], sideLines[1]);
+  const pBL = intersectSide(sideLines[2], sideLines[3]);
+  if (pTL && pTR && pBR && pBL) {
+    const polished: [CornerPoint, CornerPoint, CornerPoint, CornerPoint] = [pTL, pTR, pBR, pBL];
+    const maxShift = Math.max(
+      Math.hypot(pTL.x - bestQuad[0].x, pTL.y - bestQuad[0].y),
+      Math.hypot(pTR.x - bestQuad[1].x, pTR.y - bestQuad[1].y),
+      Math.hypot(pBR.x - bestQuad[2].x, pBR.y - bestQuad[2].y),
+      Math.hypot(pBL.x - bestQuad[3].x, pBL.y - bestQuad[3].y)
+    );
+    if (
+      maxShift <= 0.03 &&
+      isConvexQuad(polished) &&
+      hasValidQuadAngles(polished) &&
+      quadArea(polished) >= 0.1
+    ) {
+      bestQuad = polished;
+    }
+  }
+
   return {
     corners: bestQuad,
     detected: true,
@@ -1697,7 +1967,7 @@ export async function detectDocumentCornersFromDataUrl(
   dataUrl: string
 ): Promise<CornerDetectionResult> {
   const img = await loadImageFromUrl(dataUrl);
-  return detectDocumentCornersFromSource(img, undefined, { maxSide: 220 });
+  return detectDocumentCornersFromSource(img, undefined, { maxSide: 360 });
 }
 
 // Solve 8x8 linear system A * h = b for planar homography (dest -> src)
@@ -1824,8 +2094,9 @@ function estimateIlluminationField(
   w: number,
   h: number
 ): IlluminationField {
-  const gw = Math.max(12, Math.min(24, Math.round(w / 90)));
-  const gh = Math.max(12, Math.min(32, Math.round(h / 90)));
+  // Finer macro grid tracks sharper phone/hand shadows tightly without text halos
+  const gw = Math.max(16, Math.min(32, Math.round(w / 68)));
+  const gh = Math.max(16, Math.min(40, Math.round(h / 68)));
   const cellW = w / gw;
   const cellH = h / gh;
 
@@ -1860,9 +2131,8 @@ function estimateIlluminationField(
       histB.fill(0);
       histL.fill(0);
 
-      // Subsample densely inside each cell (max ~400 samples per cell -> < 4ms for whole 2800px image!)
-      const stepX = Math.max(1, Math.floor((x1 - x0) / 20));
-      const stepY = Math.max(1, Math.floor((y1 - y0) / 20));
+      const stepX = Math.max(1, Math.floor((x1 - x0) / 18));
+      const stepY = Math.max(1, Math.floor((y1 - y0) / 18));
       let count = 0;
       for (let y = y0; y < y1; y += stepY) {
         const row = y * w;
@@ -1881,22 +2151,21 @@ function estimateIlluminationField(
 
       const idx = gy * gw + gx;
       if (count > 0) {
-        // 88th percentile measures clean local paper luminance & color cast while ignoring text/stamps/photos
-        bgR[idx] = Math.max(55, pickPercentile(histR, count, 0.88));
-        bgG[idx] = Math.max(55, pickPercentile(histG, count, 0.88));
-        bgB[idx] = Math.max(55, pickPercentile(histB, count, 0.88));
-        bgLuma[idx] = Math.max(55, pickPercentile(histL, count, 0.88));
+        // 90th percentile isolates true paper background even across dense text paragraphs
+        bgR[idx] = Math.max(45, pickPercentile(histR, count, 0.9));
+        bgG[idx] = Math.max(45, pickPercentile(histG, count, 0.9));
+        bgB[idx] = Math.max(45, pickPercentile(histB, count, 0.9));
+        bgLuma[idx] = Math.max(45, pickPercentile(histL, count, 0.9));
       } else {
-        bgR[idx] = bgG[idx] = bgB[idx] = bgLuma[idx] = 240;
+        bgR[idx] = bgG[idx] = bgB[idx] = bgLuma[idx] = 246;
       }
     }
   }
 
-  // Clamp dark photo cells up toward global paper illumination so dark photo regions don't get blown out!
-  let globalLuma = 0;
+  // Clamp dark photo blocks gently while allowing strong hand/phone shadows (down to 44% luma) to whiten fully
   const sortedL = Array.from(bgLuma).sort((a, b) => a - b);
-  globalLuma = sortedL[Math.floor(sortedL.length * 0.78)] || 210;
-  const minPaperFloor = Math.max(70, globalLuma * 0.68);
+  const globalLuma = sortedL[Math.floor(sortedL.length * 0.78)] || 215;
+  const minPaperFloor = Math.max(52, globalLuma * 0.44);
   for (let i = 0; i < bgLuma.length; i++) {
     if (bgLuma[i] < minPaperFloor) {
       const lift = minPaperFloor / Math.max(1, bgLuma[i]);
@@ -1907,13 +2176,11 @@ function estimateIlluminationField(
     }
   }
 
-  // Two smooth Gaussian passes across the coarse grid -> silky smooth shadow-free field, ZERO halos!
-  for (let pass = 0; pass < 2; pass++) {
-    bgR = smoothGrid3x3(bgR, gw, gh);
-    bgG = smoothGrid3x3(bgG, gw, gh);
-    bgB = smoothGrid3x3(bgB, gw, gh);
-    bgLuma = smoothGrid3x3(bgLuma, gw, gh);
-  }
+  // Single 3x3 Gaussian pass keeps shadow boundaries tight while remaining completely smooth & halo-free
+  bgR = smoothGrid3x3(bgR, gw, gh);
+  bgG = smoothGrid3x3(bgG, gw, gh);
+  bgB = smoothGrid3x3(bgB, gw, gh);
+  bgLuma = smoothGrid3x3(bgLuma, gw, gh);
 
   return { gw, gh, bgR, bgG, bgB, bgLuma };
 }
@@ -2089,43 +2356,43 @@ function applyDocumentFilter(
         : 0.96;
     const levelStrength = baseLevel + (1 - baseLevel) * (coloredPaperFactor * 0.72);
 
-    // Comfortable non-glaring matte white paper ceiling (~242-244 instead of blinding 255)
-    const paperNormCeiling = filter === 'warm-book' ? 239 : 242;
-    const paperTargetR = filter === 'warm-book' ? 243 : 244;
-    const paperTargetG = filter === 'warm-book' ? 238 : 244;
-    const paperTargetB = filter === 'warm-book' ? 226 : 242;
-    const gainCap = 2.25 + coloredPaperFactor * 0.55; // up to 2.80 for deeply colored paper channels
+    // Clean bright white paper targets (~254) so scanned pages blend seamlessly onto pure white PDF paper
+    const paperNormCeiling = filter === 'warm-book' ? 242 : 252;
+    const paperTargetR = filter === 'warm-book' ? 248 : 254;
+    const paperTargetG = filter === 'warm-book' ? 243 : 254;
+    const paperTargetB = filter === 'warm-book' ? 231 : 254;
+    const gainCap = 3.25 + coloredPaperFactor * 0.65; // handles heavy shadows & colored paper cleanly
 
     const whiteKneeStart =
       filter === 'flat-clean'
-        ? 206
+        ? 196
         : filter === 'stamp-sign'
-        ? 204
+        ? 196
         : filter === 'magic'
-        ? 208
+        ? 198
         : filter === 'whiten'
-        ? 210
+        ? 198
         : filter === 'gray-clean'
-        ? 206
+        ? 196
         : filter === 'warm-book'
-        ? 210
-        : 224;
+        ? 202
+        : 216;
 
-    // Selective ink-depth gamma (> 1.0 deepens ALL printed text & faint strokes while keeping paper clean!)
+    // Selective ink-depth gamma (> 1.0 deepens ALL printed text & Vietnamese diacritics while keeping paper spotless!)
     const inkGamma =
       filter === 'stamp-sign'
-        ? 1.62
+        ? 1.72
         : filter === 'flat-clean'
-        ? 1.56
+        ? 1.66
         : filter === 'magic'
-        ? 1.54
+        ? 1.64
         : filter === 'gray-clean'
-        ? 1.58
+        ? 1.68
         : filter === 'whiten'
-        ? 1.5
+        ? 1.6
         : filter === 'warm-book'
-        ? 1.42
-        : 1.38;
+        ? 1.48
+        : 1.42;
 
     const colorVib =
       filter === 'stamp-sign'
@@ -2162,21 +2429,21 @@ function applyDocumentFilter(
         const targetG = locL * (1 - wbStrength) + locG * wbStrength;
         const targetB = locL * (1 - wbStrength) + locB * wbStrength;
 
-        // Equalize local paper background to soft non-glaring matte white (~242)
-        const gainR = Math.min(gainCap, paperNormCeiling / Math.max(48, targetR));
-        const gainG = Math.min(gainCap, paperNormCeiling / Math.max(48, targetG));
-        const gainB = Math.min(gainCap, paperNormCeiling / Math.max(48, targetB));
+        // Equalize local paper background to crisp bright white (~252)
+        const gainR = Math.min(gainCap, paperNormCeiling / Math.max(42, targetR));
+        const gainG = Math.min(gainCap, paperNormCeiling / Math.max(42, targetG));
+        const gainB = Math.min(gainCap, paperNormCeiling / Math.max(42, targetB));
 
         let r = origR * (1 - levelStrength + levelStrength * gainR);
         let g = origG * (1 - levelStrength + levelStrength * gainG);
         let b = origB * (1 - levelStrength + levelStrength * gainB);
 
-        // Clean Grayscale mode (deep rich ink + comfortable soft white paper, zero glare)
+        // Clean Grayscale mode (deep rich ink + spotless bright white paper)
         if (filter === 'gray-clean') {
           let gray = 0.299 * r + 0.587 * g + 0.114 * b;
           const u = Math.max(0, Math.min(1, gray / paperNormCeiling));
           gray = Math.pow(u, inkGamma) * paperNormCeiling;
-          const lift = smoothstep(whiteKneeStart, 238, gray);
+          const lift = smoothstep(whiteKneeStart, 244, gray);
           gray = gray + (paperTargetR - gray) * lift;
           if (brightness !== 0 || contrast !== 0) {
             gray = cFactor * (gray - 128) + 128 + brightOffset;
@@ -2207,8 +2474,8 @@ function applyDocumentFilter(
           colorMask = Math.max(colorMask, Math.min(1, (stampInk.blue + stampInk.red) * 1.15));
         }
 
-        // Selective Ink & Text Deepening Curve anchored at paperNormCeiling (242):
-        // Deepens faint strokes, printed text, and table lines without washing out paper or blowing highlights!
+        // Selective Ink & Text Deepening Curve anchored at paperNormCeiling (252):
+        // Deepens faint strokes, printed text, and table lines while keeping paper pure white!
         const uNorm = Math.max(0, Math.min(1, luma / paperNormCeiling));
         if (uNorm < 0.96 && luma > 0.5) {
           // Slightly gentler gamma on vivid photos/stamps so colors stay rich rather than muddy
@@ -2228,19 +2495,14 @@ function applyDocumentFilter(
           }
         }
 
-        // Smooth paper-whitening shoulder -> clean, natural, non-glaring matte white (~244, NOT 255 glare!)
+        // Smooth paper-whitening shoulder -> clean, spotless white paper (~254) with zero gray cast!
         const postLuma = 0.299 * r + 0.587 * g + 0.114 * b;
-        const paperMask = (1 - colorMask * 0.94) * smoothstep(whiteKneeStart, 238, postLuma);
+        const paperMask = (1 - colorMask * 0.94) * smoothstep(whiteKneeStart, 244, postLuma);
         if (paperMask > 0.001) {
           r = r + (paperTargetR - r) * paperMask;
           g = g + (paperTargetG - g) * paperMask;
           b = b + (paperTargetB - b) * paperMask;
         }
-
-        // Soft highlight cap on non-paper regions to avoid harsh digital glare
-        if (r > 248 && colorMask < 0.25) r = 246 + (r - 248) * 0.25;
-        if (g > 248 && colorMask < 0.25) g = 246 + (g - 248) * 0.25;
-        if (b > 248 && colorMask < 0.25) b = 245 + (b - 248) * 0.25;
 
         // Subtle, natural color richness on genuine colored ink (red stamps / blue signatures)
         if (colorVib > 1.005 && colorMask > 0.01) {
@@ -2268,9 +2530,9 @@ function applyDocumentFilter(
         }
 
         if (filter === 'warm-book') {
-          r *= 0.995;
-          g *= 0.982;
-          b *= 0.948;
+          r *= 0.996;
+          g *= 0.985;
+          b *= 0.955;
         }
 
         if (brightness !== 0 || contrast !== 0) {
@@ -2288,16 +2550,16 @@ function applyDocumentFilter(
   }
 
   // === SELECTIVE BLUE HANDWRITING & RED STAMP SCAN LAYER ('ink-layer') ===
-  // Clean non-glaring matte white paper + deep crisp black printed text + independently toggleable
+  // Spotless bright white paper + deep crisp black printed text + independently toggleable
   // blue handwriting/signature ink layer & red official stamp layer!
   if (filter === 'ink-layer') {
     const field = estimateIlluminationField(data, w, h);
     const layer: InkLayerOptions = { ...DEFAULT_INK_LAYER, ...(inkLayer || {}) };
     const sens = (Math.max(0, Math.min(100, layer.sensitivity)) - 50) / 50;
-    const bwCut = 192 + contrast * 0.55 - brightOffset * 0.35;
-    const bwRamp = 26;
-    const blackFloor = 8;
-    const paperWhite = 245;
+    const bwCut = 196 + contrast * 0.55 - brightOffset * 0.35;
+    const bwRamp = 24;
+    const blackFloor = 6;
+    const paperWhite = 254;
 
     for (let y = 0; y < h; y++) {
       const ny = (y + 0.5) * invH;
@@ -2314,10 +2576,10 @@ function applyDocumentFilter(
         const locG = sampleFieldBilinear(field.bgG, field.gw, field.gh, nx, ny);
         const locB = sampleFieldBilinear(field.bgB, field.gw, field.gh, nx, ny);
 
-        // Full local per-channel paper white-balance (handles strongly colored paper too!)
-        const gainR = Math.min(2.75, 245 / Math.max(48, locR));
-        const gainG = Math.min(2.75, 245 / Math.max(48, locG));
-        const gainB = Math.min(2.75, 245 / Math.max(48, locB));
+        // Full local per-channel paper white-balance (handles heavy shadows & colored paper!)
+        const gainR = Math.min(3.25, 254 / Math.max(42, locR));
+        const gainG = Math.min(3.25, 254 / Math.max(42, locG));
+        const gainB = Math.min(3.25, 254 / Math.max(42, locB));
 
         const nr = clampByte(origR * gainR);
         const ng = clampByte(origG * gainG);
@@ -2326,7 +2588,7 @@ function applyDocumentFilter(
 
         const { blue, red, inkDepth } = classifyBlueRedInk(nr, ng, nb, layer.sensitivity);
 
-        // Base layer: deep anti-aliased black text on soft matte white paper
+        // Base layer: deep anti-aliased black text on spotless white paper
         let baseVal = paperWhite;
         if (layer.keepBlack) {
           const t = smoothstep(bwCut - bwRamp, bwCut + bwRamp, luma);
@@ -2349,7 +2611,7 @@ function applyDocumentFilter(
             const targetB = paperWhite + (176 - paperWhite) * bDens;
             const mixR = targetR * 0.74 + nr * 0.26;
             const mixG = targetG * 0.74 + ng * 0.26;
-            const mixB = targetB * 0.74 + Math.min(238, nb * 1.02) * 0.26;
+            const mixB = targetB * 0.74 + Math.min(242, nb * 1.02) * 0.26;
             const wBlue = smoothstep(0.03, 0.6, blue);
             outR = outR + (mixR - outR) * wBlue;
             outG = outG + (mixG - outG) * wBlue;
@@ -2372,7 +2634,7 @@ function applyDocumentFilter(
             const targetR = paperWhite + (198 - paperWhite) * rDens;
             const targetG = paperWhite + (18 - paperWhite) * rDens;
             const targetB = paperWhite + (28 - paperWhite) * rDens;
-            const mixR = targetR * 0.76 + Math.min(238, nr * 1.02) * 0.24;
+            const mixR = targetR * 0.76 + Math.min(242, nr * 1.02) * 0.24;
             const mixG = targetG * 0.76 + ng * 0.24;
             const mixB = targetB * 0.76 + nb * 0.24;
             let wRed = smoothstep(0.03, 0.58, red);
@@ -2409,11 +2671,11 @@ function applyDocumentFilter(
     const field = estimateIlluminationField(data, w, h);
 
     const cutCenter =
-      filter === 'bw-eco' ? 174 : filter === 'bw-bold' ? 206 : 192;
+      filter === 'bw-eco' ? 180 : filter === 'bw-bold' ? 212 : 198;
     const adjustedCut = cutCenter + contrast * 0.6 - brightOffset * 0.4;
-    const rampHalf = filter === 'bw-bold' ? 19 : filter === 'bw-eco' ? 23 : 24;
-    const inkFloor = filter === 'bw-eco' ? 24 : filter === 'bw-bold' ? 4 : 10;
-    const paperCeiling = 245;
+    const rampHalf = filter === 'bw-bold' ? 17 : filter === 'bw-eco' ? 21 : 22;
+    const inkFloor = filter === 'bw-eco' ? 20 : filter === 'bw-bold' ? 2 : 6;
+    const paperCeiling = 254;
 
     for (let y = 0; y < h; y++) {
       const ny = (y + 0.5) * invH;
@@ -2421,13 +2683,13 @@ function applyDocumentFilter(
       for (let x = 0; x < w; x++) {
         const nx = (x + 0.5) * invW;
         const p = (row + x) * 4;
-        // Per-channel paper-relative luminance ensures dark text on colored paper separates cleanly!
+        // Per-channel paper-relative luminance ensures dark text on colored/shadowed paper separates cleanly!
         const locR = sampleFieldBilinear(field.bgR, field.gw, field.gh, nx, ny);
         const locG = sampleFieldBilinear(field.bgG, field.gw, field.gh, nx, ny);
         const locB = sampleFieldBilinear(field.bgB, field.gw, field.gh, nx, ny);
-        const normR = Math.min(255, (data[p] / Math.max(48, locR)) * 245);
-        const normG = Math.min(255, (data[p + 1] / Math.max(48, locG)) * 245);
-        const normB = Math.min(255, (data[p + 2] / Math.max(48, locB)) * 245);
+        const normR = Math.min(255, (data[p] / Math.max(42, locR)) * 254);
+        const normG = Math.min(255, (data[p + 1] / Math.max(42, locG)) * 254);
+        const normB = Math.min(255, (data[p + 2] / Math.max(42, locB)) * 254);
         const norm = 0.299 * normR + 0.587 * normG + 0.114 * normB;
 
         const t = smoothstep(adjustedCut - rampHalf, adjustedCut + rampHalf, norm);
@@ -2446,17 +2708,17 @@ function applyDocumentFilter(
 
     if (filter === 'lighten') {
       const l = 0.299 * r + 0.587 * g + 0.114 * b;
-      const u = Math.max(0, Math.min(1, l / 244));
-      // Gently lift midtones while deepening dark text and capping glare at 244
-      const targetL = l < 130 ? Math.pow(u, 1.24) * 244 : Math.pow(u, 0.86) * 244;
+      const u = Math.max(0, Math.min(1, l / 254));
+      // Gently lift midtones while deepening dark text up to pure clean white
+      const targetL = l < 130 ? Math.pow(u, 1.24) * 254 : Math.pow(u, 0.84) * 254;
       const sc = l > 1 ? targetL / l : 1;
-      r = Math.min(245, r * sc);
-      g = Math.min(245, g * sc);
-      b = Math.min(245, b * sc);
+      r = Math.min(254, r * sc);
+      g = Math.min(254, g * sc);
+      b = Math.min(254, b * sc);
     } else if (filter === 'grayscale') {
       const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-      const u = Math.max(0, Math.min(1, gray / 244));
-      const deepened = Math.pow(u, 1.42) * 244;
+      const u = Math.max(0, Math.min(1, gray / 254));
+      const deepened = Math.pow(u, 1.44) * 254;
       r = g = b = deepened;
     }
 
@@ -2524,9 +2786,10 @@ export async function generateFilterThumbnails(options: {
 }
 
 /**
- * Luminance-only Edge-Aware Unsharp Mask (USM):
- * Sharpens strictly on Luminance (Y) and adds the same delta to R/G/B,
- * preventing colored halo/chromatic noise fringes on stamps, signatures, and paper.
+ * Dual-Scale Luminance-Only Edge-Aware Unsharp Mask + Local Stroke Clarity:
+ * Combines a fine 3x3 detail pass (sharpens Vietnamese diacritics & thin serif strokes)
+ * with a medium 5x5 local clarity pass (snaps slightly soft mobile-camera focus into crisp print)
+ * strictly on Luminance (Y) so stamps, signatures, and clean white paper stay halo- and speckle-free.
  */
 export function applyAdaptiveSharpen(imageData: ImageData, amount: number): ImageData {
   if (amount <= 0.02) return imageData;
@@ -2540,17 +2803,46 @@ export function applyAdaptiveSharpen(imageData: ImageData, amount: number): Imag
     luma[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
   }
 
-  // Higher noise-gate threshold (7) keeps sensor grain & video compression artifacts smooth!
-  const threshold = 7;
-
-  for (let y = 1; y < h - 1; y++) {
+  // Fast separable 5-tap Gaussian blur [1, 4, 6, 4, 1]/16 for medium-scale stroke clarity
+  const tmpH = new Float32Array(n);
+  const blur5 = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
     const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
+    tmpH[row] = luma[row];
+    tmpH[row + 1] = luma[row + 1];
+    tmpH[row + w - 2] = luma[row + w - 2];
+    tmpH[row + w - 1] = luma[row + w - 1];
+    for (let x = 2; x < w - 2; x++) {
+      const i = row + x;
+      tmpH[i] =
+        (luma[i - 2] + luma[i - 1] * 4 + luma[i] * 6 + luma[i + 1] * 4 + luma[i + 2]) * 0.0625;
+    }
+  }
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
+      const i = row + x;
+      blur5[i] =
+        (tmpH[i - 2 * w] +
+          tmpH[i - w] * 4 +
+          tmpH[i] * 6 +
+          tmpH[i + w] * 4 +
+          tmpH[i + 2 * w]) *
+        0.0625;
+    }
+  }
+
+  // Crisp text-aware noise gate (4.0) keeps pure white paper noise-free while sharpening fine strokes
+  const threshold = 4.0;
+
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
       const i = row + x;
       const c = luma[i];
-      if (c >= 238) continue;
+      if (c >= 247) continue;
 
-      const blur =
+      const blur3 =
         (luma[i - w - 1] +
           luma[i - w] * 2 +
           luma[i - w + 1] +
@@ -2562,15 +2854,17 @@ export function applyAdaptiveSharpen(imageData: ImageData, amount: number): Imag
           luma[i + w + 1]) *
         0.0625;
 
-      const diff = c - blur;
+      const diffFine = c - blur3;
+      const diffMed = c - blur5[i];
+      const diff = diffFine * 0.72 + diffMed * 0.34;
       const absDiff = Math.abs(diff);
       if (absDiff < threshold) continue;
 
-      // Asymmetric ink-edge deepening: darkens character strokes crisply (1.24x) while suppressing
-      // bright white halos (0.52x) so text looks bold & sharp with zero paper glare
-      const asym = diff < 0 ? 1.24 : 0.52;
-      const gain = amount * asym * smoothstep(threshold, threshold + 18, absDiff);
-      const delta = Math.max(-42, Math.min(24, diff * gain));
+      // Strong asymmetric ink-edge deepening: darkens character strokes crisply (1.42x) while suppressing
+      // bright ringing halos (0.45x) so small Vietnamese text reads like laser print
+      const asym = diff < 0 ? 1.42 : 0.45;
+      const gain = amount * asym * smoothstep(threshold, threshold + 14, absDiff);
+      const delta = Math.max(-58, Math.min(28, diff * gain));
 
       const p = i * 4;
       data[p] = clampByte(data[p] + delta);
@@ -2588,7 +2882,7 @@ export async function processScanPage(options: {
   inkLayer?: InkLayerOptions;
   brightness: number;
   contrast: number;
-  sharpness?: number; // 0..100 (default 30 — subtle & natural)
+  sharpness?: number; // 0..100 (default 60 — razor-crisp document text)
   rotation: number;
   maxDimension?: number;
 }): Promise<{ dataUrl: string; width: number; height: number }> {
@@ -2599,7 +2893,7 @@ export async function processScanPage(options: {
     inkLayer,
     brightness,
     contrast,
-    sharpness = 30,
+    sharpness = 60,
     rotation,
     maxDimension = 2800,
   } = options;
@@ -2607,7 +2901,7 @@ export async function processScanPage(options: {
   const img = await loadImageFromUrl(originalDataUrl);
 
   const fullFrame = isFullFrameCorners(corners);
-  const srcMax = fullFrame ? maxDimension : Math.min(3800, Math.max(maxDimension * 1.45, 3400));
+  const srcMax = fullFrame ? maxDimension : Math.min(4096, Math.max(maxDimension * 1.5, 3600));
   const srcScale = Math.min(1, srcMax / Math.max(img.width, img.height));
   const srcW = Math.max(1, Math.round(img.width * srcScale));
   const srcH = Math.max(1, Math.round(img.height * srcScale));
@@ -2634,9 +2928,17 @@ export async function processScanPage(options: {
 
     let outW = Math.max(120, Math.round(Math.max(topW, botW)));
     let outH = Math.max(120, Math.round(Math.max(leftH, rightH)));
-    const outScale = Math.min(1, maxDimension / Math.max(outW, outH));
-    outW = Math.round(outW * outScale);
-    outH = Math.round(outH * outScale);
+    const rawLong = Math.max(outW, outH);
+
+    // Upscale distant/small crops via Catmull-Rom bicubic (up to 2.2x, target >= 1800px long side)
+    // so Vietnamese diacritics stay razor sharp instead of blurry when cropped from medium distance!
+    const minTargetLong = maxDimension > 800 ? Math.min(maxDimension, 1800) : 0;
+    let outScale = Math.min(1, maxDimension / rawLong);
+    if (minTargetLong > 0 && rawLong < minTargetLong) {
+      outScale = Math.min(2.2, minTargetLong / rawLong);
+    }
+    outW = Math.max(120, Math.round(outW * outScale));
+    outH = Math.max(120, Math.round(outH * outScale));
 
     const dstPts: [number, number][] = [
       [0, 0],
@@ -2746,13 +3048,13 @@ export async function processScanPage(options: {
     warpCtx.putImageData(dstImgData, 0, 0);
   }
 
-  // Apply natural document filter + gentle luminance-only sharpening
+  // Apply natural document filter + dual-scale luminance text sharpening
   const sharpenFactor =
     maxDimension <= 300
       ? 0
       : filter === 'original'
-      ? Math.max(0, (sharpness - 30) / 70) * 0.65
-      : (sharpness / 100) * 0.85;
+      ? Math.max(0, (sharpness - 20) / 80) * 0.92
+      : (sharpness / 100) * 1.48;
 
   if (filter !== 'original' || brightness !== 0 || contrast !== 0 || sharpenFactor > 0.02) {
     const ctx = warpedCanvas.getContext('2d', { willReadFrequently: true });
@@ -2786,7 +3088,7 @@ export async function processScanPage(options: {
   }
 
   return {
-    dataUrl: finalCanvas.toDataURL('image/jpeg', 0.95),
+    dataUrl: finalCanvas.toDataURL('image/jpeg', 0.96),
     width: finalCanvas.width,
     height: finalCanvas.height,
   };

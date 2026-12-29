@@ -109,7 +109,7 @@ export interface SavedSignature {
 
 export type PageSizeOption = 'a3' | 'a4' | 'a5' | 'b4' | 'b5' | 'letter' | 'legal' | 'fit';
 export type PageOrientation = 'portrait' | 'landscape';
-export type MarginOption = 'none' | 'small' | 'normal';
+export type MarginOption = 'fill' | 'none' | 'small' | 'normal';
 export type PdfDpiOption = 150 | 200 | 300 | 0; // 0 = giữ nguyên độ phân giải gốc của ảnh
 
 export interface UserPreferences {

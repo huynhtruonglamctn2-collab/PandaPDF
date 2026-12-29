@@ -94,7 +94,8 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
 
   // 2. Fetch live /version.json bypassing every HTTP & Service Worker cache
   try {
-    const url = `${window.location.origin}/version.json?_t=${Date.now()}`;
+    const base = import.meta.env.BASE_URL || '/';
+    const url = `${window.location.origin}${base}version.json?_t=${Date.now()}`;
     const res = await fetch(url, {
       method: 'GET',
       cache: 'no-store',

@@ -8,13 +8,16 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const rootDir = import.meta.dirname;
+  const rawBase = process.env.VITE_BASE_PATH || '/';
+  const basePath = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
   const buildDate = new Date();
   const buildTimeIso = buildDate.toISOString();
   const buildId = String(buildDate.getTime());
 
   const getLatestSourceVersion = () => {
     try {
-      const srcDir = path.resolve(__dirname, 'src');
+      const srcDir = path.resolve(rootDir, 'src');
       let latestMs = buildDate.getTime();
       const walk = (dir: string) => {
         for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
@@ -39,6 +42,7 @@ export default defineConfig(() => {
   };
 
   return {
+    base: basePath,
     define: {
       __APP_BUILD_ID__: JSON.stringify(buildId),
       __APP_BUILD_TIME__: JSON.stringify(buildTimeIso),
@@ -48,32 +52,32 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.png', 'icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+        includeAssets: ['favicon.png', 'icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'welcome-panda-opt.jpg'],
         manifest: {
-          id: '/',
+          id: basePath,
           name: 'PandaPDF — Quét & Công Cụ PDF',
           short_name: 'PandaPDF',
           description: 'Ứng dụng quét tài liệu và bộ công cụ xử lý PDF toàn diện chủ đề gấu trúc dễ thương.',
           theme_color: '#2F855A',
           background_color: '#F7F9F5',
           display: 'standalone',
-          start_url: '/',
-          scope: '/',
+          start_url: basePath,
+          scope: basePath,
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: 'pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: 'pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: 'pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -120,8 +124,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like
@@ -134,8 +137,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(rootDir, 'dist');
+          const srcAssets = path.resolve(rootDir, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -155,7 +158,7 @@ export default defineConfig(() => {
         },
         closeBundle(error?: Error): void {
           if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
+          const distDir = path.resolve(rootDir, 'dist');
           if (!fs.existsSync(distDir)) return;
           fs.writeFileSync(
             path.join(distDir, 'version.json'),
@@ -179,11 +182,11 @@ export default defineConfig(() => {
             }
             if (!pendingBuild) {
               pendingBuild = new Promise<void>((resolve, reject) => {
-                const viteBin = path.resolve(__dirname, 'node_modules/.bin/vite');
+                const viteBin = path.resolve(rootDir, 'node_modules/.bin/vite');
                 execFile(
                   viteBin,
                   ['build'],
-                  {cwd: __dirname, maxBuffer: 10 * 1024 * 1024},
+                  {cwd: rootDir, maxBuffer: 10 * 1024 * 1024},
                   (err) => {
                     if (err) reject(err);
                     else resolve();
@@ -197,7 +200,7 @@ export default defineConfig(() => {
           };
 
           server.middlewares.use('/pandapdf-standalone.html', (req, res, next) => {
-            const standalonePath = path.resolve(__dirname, 'dist/pandapdf-standalone.html');
+            const standalonePath = path.resolve(rootDir, 'dist/pandapdf-standalone.html');
             if (req.method !== 'GET' && req.method !== 'HEAD') {
               next();
               return;
@@ -227,7 +230,7 @@ export default defineConfig(() => {
         },
         closeBundle(error?: Error): void {
           if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
+          const distDir = path.resolve(rootDir, 'dist');
           const indexHtmlPath = path.join(distDir, 'index.html');
           const assetsDir = path.join(distDir, 'assets');
           if (!fs.existsSync(indexHtmlPath) || !fs.existsSync(assetsDir)) return;
@@ -247,22 +250,22 @@ export default defineConfig(() => {
           if (fs.existsSync(faviconPngPath)) {
             const pngB64 = fs.readFileSync(faviconPngPath).toString('base64');
             html = html.replace(
-              /<link[^>]+href=["']\/favicon\.png["'][^>]*>/i,
+              /<link[^>]+href=["'][^"']*favicon\.png["'][^>]*>/i,
               () => `<link rel="icon" type="image/png" href="data:image/png;base64,${pngB64}" />`
             );
           } else if (fs.existsSync(iconSvgPath)) {
             const svgB64 = fs.readFileSync(iconSvgPath).toString('base64');
             html = html.replace(
-              /<link[^>]+href=["']\/icon\.svg["'][^>]*>/i,
+              /<link[^>]+href=["'][^"']*icon\.svg["'][^>]*>/i,
               () => `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,${svgB64}" />`
             );
           }
 
-          // Inline main CSS stylesheet
+          // Inline main CSS stylesheet (works with both "/" and subpath bases like "/PandaPDF/")
           html = html.replace(
-            /<link[^>]+rel=["']stylesheet["'][^>]+href=["'](\/assets\/[^"']+\.css)["'][^>]*>/gi,
-            (_match, cssHref: string) => {
-              const cssPath = path.join(distDir, cssHref.replace(/^\//, ''));
+            /<link[^>]+rel=["']stylesheet["'][^>]+href=["'][^"']*\/(assets\/[^"']+\.css)["'][^>]*>/gi,
+            (_match, relCssPath: string) => {
+              const cssPath = path.join(distDir, relCssPath);
               if (!fs.existsSync(cssPath)) return '';
               const cssText = fs
                 .readFileSync(cssPath, 'utf-8')
@@ -296,8 +299,14 @@ export default defineConfig(() => {
           }
 
           // Prepare base64 replacements for bundled Panda images & custom logo
-          const srcImagesDir = path.resolve(__dirname, 'src/assets/images');
+          const srcImagesDir = path.resolve(rootDir, 'src/assets/images');
           const imageReplacements: [string, string][] = [];
+          const pushAssetRepl = (relPath: string, dataUrl: string) => {
+            imageReplacements.push([`${basePath}${relPath}`, dataUrl]);
+            if (basePath !== '/') {
+              imageReplacements.push([`/${relPath}`, dataUrl]);
+            }
+          };
           if (fs.existsSync(srcImagesDir)) {
             for (const imgFile of fs.readdirSync(srcImagesDir)) {
               const fullImgPath = path.join(srcImagesDir, imgFile);
@@ -312,37 +321,29 @@ export default defineConfig(() => {
                   ? 'image/svg+xml'
                   : 'image/jpeg';
               const b64 = fs.readFileSync(fullImgPath).toString('base64');
-              imageReplacements.push([`/src/assets/images/${imgFile}`, `data:${mime};base64,${b64}`]);
+              pushAssetRepl(`src/assets/images/${imgFile}`, `data:${mime};base64,${b64}`);
             }
           }
-          // Inline the custom Panda logo (using crisp 512px PNG with matching framing to keep standalone HTML lightweight)
-          const customLogoUrl = '/assets/aistudio/Gemini_Generated_Image_8f3d8acdbdd1cef8_9ea0e606.png';
+          // Inline the custom Panda logo (crisp 512px PNG)
           const optimizedLogoPath = path.join(distDir, 'pwa-maskable-512x512.png');
-          const fallbackLogoPath = path.resolve(__dirname, 'public/assets/aistudio/Gemini_Generated_Image_8f3d8acdbdd1cef8_9ea0e606.png');
-          const logoSourcePath = fs.existsSync(optimizedLogoPath) ? optimizedLogoPath : fallbackLogoPath;
-          if (fs.existsSync(logoSourcePath)) {
-            const logoB64 = fs.readFileSync(logoSourcePath).toString('base64');
-            imageReplacements.push([customLogoUrl, `data:image/png;base64,${logoB64}`]);
+          if (fs.existsSync(optimizedLogoPath)) {
+            const logoB64 = fs.readFileSync(optimizedLogoPath).toString('base64');
+            pushAssetRepl('pwa-maskable-512x512.png', `data:image/png;base64,${logoB64}`);
           }
-          // Inline the Welcome Screen Panda artwork (optimized 900px JPEG matching the 1512x1640 illustration crop)
-          const welcomeArtUrl = '/assets/aistudio/Gemini_Generated_Image_8d0208c49b9f3b5b_ed9d734f.png';
+          // Inline the Welcome Screen Panda artwork (optimized 900px JPEG)
           const optimizedWelcomePath = path.join(distDir, 'welcome-panda-opt.jpg');
-          const fallbackWelcomePath = path.resolve(__dirname, 'public/assets/aistudio/Gemini_Generated_Image_8d0208c49b9f3b5b_ed9d734f.png');
           if (fs.existsSync(optimizedWelcomePath)) {
             const welcomeB64 = fs.readFileSync(optimizedWelcomePath).toString('base64');
-            imageReplacements.push([welcomeArtUrl, `data:image/jpeg;base64,${welcomeB64}`]);
-          } else if (fs.existsSync(fallbackWelcomePath)) {
-            const welcomeB64 = fs.readFileSync(fallbackWelcomePath).toString('base64');
-            imageReplacements.push([welcomeArtUrl, `data:image/png;base64,${welcomeB64}`]);
+            pushAssetRepl('welcome-panda-opt.jpg', `data:image/jpeg;base64,${welcomeB64}`);
           }
 
           // Bundle the entry module + all dynamic chunks (html2canvas, purify, canvg) into ONE classic IIFE <script>
           // so clicking the exported .html runs immediately on file:// AND any web server with zero module/CORS errors.
           let inlinedClassicScript = '';
           html = html.replace(
-            /<script[^>]+type=["']module["'][^>]+src=["'](\/assets\/[^"']+\.js)["'][^>]*><\/script>/gi,
-            (_match, jsHref: string) => {
-              const jsPath = path.join(distDir, jsHref.replace(/^\//, ''));
+            /<script[^>]+type=["']module["'][^>]+src=["'][^"']*\/(assets\/[^"']+\.js)["'][^>]*><\/script>/gi,
+            (_match, relJsPath: string) => {
+              const jsPath = path.join(distDir, relJsPath);
               if (!fs.existsSync(jsPath)) return '';
               const bundledApp = esbuild.buildSync({
                 entryPoints: [jsPath],
@@ -388,7 +389,7 @@ export default defineConfig(() => {
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(rootDir, '.'),
       },
     },
     server: {

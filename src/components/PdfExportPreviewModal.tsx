@@ -266,7 +266,7 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
           </div>
 
           {pageSize !== 'fit' && (
-            <div className="grid grid-cols-2 gap-3.5">
+            <div className="space-y-3">
               <div>
                 <span className="block text-xs font-semibold text-white/65 mb-1.5">Hướng giấy</span>
                 <div className="grid grid-cols-2 gap-1.5">
@@ -283,7 +283,7 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
                       className={`min-h-[38px] rounded-xl text-xs font-bold ${
                         orientation === o.id
                           ? 'bg-[#2F855A] text-white'
-                          : 'bg-white/8 text-white/80'
+                          : 'bg-white/8 text-white/80 hover:bg-white/15'
                       }`}
                     >
                       {o.label}
@@ -292,23 +292,31 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
                 </div>
               </div>
               <div>
-                <span className="block text-xs font-semibold text-white/65 mb-1.5">Lề trang</span>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <span className="text-xs font-semibold text-white/65">Khung giấy & Lề trang</span>
+                  {margin === 'fill' && (
+                    <span className="text-[10px] font-semibold text-[#4ADE80]">
+                      Tràn kín theo 4 mép đã cắt
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
                   {(
                     [
-                      { id: 'none', label: '0' },
-                      { id: 'small', label: 'Nhỏ' },
-                      { id: 'normal', label: 'Vừa' },
+                      { id: 'fill', label: 'Tràn khung' },
+                      { id: 'none', label: 'Vừa khít' },
+                      { id: 'small', label: 'Lề nhỏ' },
+                      { id: 'normal', label: 'Lề vừa' },
                     ] as const
                   ).map((m) => (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() => onChangeMargin(m.id)}
-                      className={`min-h-[38px] rounded-xl text-xs font-bold ${
+                      className={`min-h-[38px] px-1 rounded-xl text-[11px] sm:text-xs font-bold transition-colors ${
                         margin === m.id
                           ? 'bg-[#2F855A] text-white'
-                          : 'bg-white/8 text-white/80'
+                          : 'bg-white/8 text-white/80 hover:bg-white/15'
                       }`}
                     >
                       {m.label}

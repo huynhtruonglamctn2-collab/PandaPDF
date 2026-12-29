@@ -1964,24 +1964,101 @@ export const PdfDocumentBuilderStudio: React.FC<{
   const imgRef = useRef<HTMLInputElement | null>(null);
   const builderGalleryId = useId();
 
+  const csvToMarkdownTable = (rawCsv: string): string => {
+    const lines = rawCsv
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .filter((l) => l.trim().length > 0);
+    if (lines.length === 0) return '';
+
+    const parseCsvLine = (line: string): string[] => {
+      const cells: string[] = [];
+      let cur = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && line[i + 1] === '"') {
+            cur += '"';
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if ((ch === ',' || ch === ';') && !inQuotes) {
+          cells.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      cells.push(cur.trim());
+      return cells;
+    };
+
+    return lines
+      .map((line) => {
+        const cols = parseCsvLine(line).map((c) => c.replace(/\|/g, '/'));
+        return `| ${cols.join(' | ')} |`;
+      })
+      .join('\n');
+  };
+
   const htmlToReadableText = (html: string) => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(html, 'text/html');
     doc.querySelectorAll('script, style, noscript').forEach((n) => n.remove());
     const extractedTitle = doc.querySelector('title')?.textContent?.trim() || '';
-    const lines: string[] = [];
-    doc.body.querySelectorAll('h1, h2, h3, p, li, tr').forEach((el) => {
-      const txt = el.textContent?.replace(/\s+/g, ' ').trim();
-      if (!txt) return;
-      if (el.tagName === 'H1') lines.push(`# ${txt}`);
-      else if (el.tagName === 'H2' || el.tagName === 'H3') lines.push(`## ${txt}`);
-      else if (el.tagName === 'LI') lines.push(`- ${txt}`);
-      else lines.push(txt);
+    const extractedImages: string[] = [];
+    doc.body.querySelectorAll('img').forEach((imgEl) => {
+      const src = imgEl.getAttribute('src') || '';
+      if (src.startsWith('data:image/') && extractedImages.length < 12) {
+        extractedImages.push(src);
+      }
     });
+
+    const lines: string[] = [];
+    const walkBlock = (node: Element) => {
+      const tag = node.tagName;
+      if (tag === 'TABLE') {
+        const rows = Array.from(node.querySelectorAll('tr'));
+        for (const tr of rows) {
+          const cells = Array.from(tr.querySelectorAll('th, td')).map((cell) =>
+            (cell.textContent || '').replace(/\s+/g, ' ').replace(/\|/g, '/').trim()
+          );
+          if (cells.some(Boolean)) {
+            lines.push(`| ${cells.join(' | ')} |`);
+          }
+        }
+        lines.push('');
+        return;
+      }
+      if (tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'P' || tag === 'LI') {
+        const txt = (node.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt) return;
+        if (tag === 'H1') lines.push(`# ${txt}`);
+        else if (tag === 'H2') lines.push(`## ${txt}`);
+        else if (tag === 'H3') lines.push(`### ${txt}`);
+        else if (tag === 'LI') lines.push(`- ${txt}`);
+        else {
+          const strongChild = node.children.length === 1 && (node.children[0].tagName === 'STRONG' || node.children[0].tagName === 'B');
+          lines.push(strongChild ? `**${txt}**` : txt);
+        }
+        return;
+      }
+      for (const child of Array.from(node.children)) {
+        walkBlock(child);
+      }
+    };
+
+    for (const child of Array.from(doc.body.children)) {
+      walkBlock(child);
+    }
+
     const fallbackText = doc.body.textContent?.replace(/\n{3,}/g, '\n\n').trim() || '';
     return {
       title: extractedTitle,
       text: lines.length > 0 ? lines.join('\n') : fallbackText,
+      images: extractedImages,
     };
   };
 
@@ -2001,11 +2078,19 @@ export const PdfDocumentBuilderStudio: React.FC<{
       } else if (lower.endsWith('.docx')) {
         const buf = await file.arrayBuffer();
         setProgress(48);
-        const res = await mammoth.extractRawText({ arrayBuffer: buf });
+        const res = await mammoth.convertToHtml({ arrayBuffer: buf });
+        const parsed = htmlToReadableText(res.value);
         setProgress(100);
         setTitle(file.name.replace(/\.docx$/i, ''));
-        setBodyText(res.value.trim());
-        onNotify('Đã đọc xong nội dung tệp Word (.docx)!');
+        setBodyText(parsed.text.trim());
+        if (parsed.images.length > 0) {
+          setAttachedImages(parsed.images);
+        }
+        onNotify(
+          parsed.images.length > 0
+            ? `Đã đọc tệp Word (.docx) kèm cấu trúc bảng & ${parsed.images.length} hình ảnh!`
+            : 'Đã đọc xong nội dung & bố cục tệp Word (.docx)!'
+        );
       } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
         const raw = await file.text();
         setProgress(65);
@@ -2013,7 +2098,16 @@ export const PdfDocumentBuilderStudio: React.FC<{
         setProgress(100);
         setTitle(parsed.title || file.name.replace(/\.html?$/i, ''));
         setBodyText(parsed.text);
-        onNotify('Đã phân tích nội dung tệp HTML!');
+        if (parsed.images.length > 0) {
+          setAttachedImages(parsed.images);
+        }
+        onNotify('Đã phân tích nội dung & bố cục tệp HTML!');
+      } else if (lower.endsWith('.csv')) {
+        const raw = await file.text();
+        setProgress(100);
+        setTitle(file.name.replace(/\.csv$/i, ''));
+        setBodyText(csvToMarkdownTable(raw));
+        onNotify('Đã chuyển bảng dữ liệu CSV sẵn sàng xuất PDF!');
       } else {
         const raw = await file.text();
         setProgress(100);
@@ -2040,6 +2134,9 @@ export const PdfDocumentBuilderStudio: React.FC<{
       setTitle(parsed.title || target);
       setSubtitle(target);
       setBodyText(parsed.text);
+      if (parsed.images.length > 0) {
+        setAttachedImages(parsed.images);
+      }
       onNotify('Đã tải nội dung trang web thành công!');
     } catch {
       onNotify(

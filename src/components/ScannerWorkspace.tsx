@@ -330,7 +330,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   });
   const [pageSize, setPageSize] = useState<PageSizeOption>(preferences.defaultPageSize);
   const [orientation, setOrientation] = useState<PageOrientation>('portrait');
-  const [margin, setMargin] = useState<MarginOption>('small');
+  const [margin, setMargin] = useState<MarginOption>('fill');
   const [quality, setQuality] = useState<number>(preferences.defaultQuality);
   const [dpi, setDpi] = useState<PdfDpiOption>(preferences.defaultDpi ?? 200);
   const [exportedDoc, setExportedDoc] = useState<SavedDocument | null>(null);
@@ -380,7 +380,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           setMode(active.mode || 'document');
           setPageSize(active.pageSize || preferences.defaultPageSize);
           setOrientation(active.orientation || 'portrait');
-          setMargin(active.margin || 'small');
+          setMargin(active.margin || 'fill');
           setQuality(active.quality || preferences.defaultQuality);
           setDpi(typeof active.dpi === 'number' ? active.dpi : (preferences.defaultDpi ?? 200));
           setIdFrontUrl(active.idFrontUrl ?? null);
@@ -548,7 +548,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     setMode(draft.mode || 'document');
     setPageSize(draft.pageSize || preferences.defaultPageSize);
     setOrientation(draft.orientation || 'portrait');
-    setMargin(draft.margin || 'small');
+    setMargin(draft.margin || 'fill');
     setQuality(draft.quality || preferences.defaultQuality);
     setIdFrontUrl(draft.idFrontUrl ?? null);
     setIdBackUrl(draft.idBackUrl ?? null);
@@ -946,7 +946,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         }
 
         const filter = resolveFilterForMode(mode);
-        const defaultSharpness = 30;
+        const defaultSharpness = 60;
         const processed = await processScanPage({
           originalDataUrl: dataUrl,
           corners,
@@ -1044,7 +1044,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.95);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.96);
 
     // Snapshot smoothed live corners at the exact shutter instant (exact same FOV as video frame!)
     const lockedCorners: Quad | null =
@@ -1069,9 +1069,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             filter: autoWhiten ? 'magic' : 'original',
             brightness: 0,
             contrast: 0,
-            sharpness: 55,
+            sharpness: 60,
             rotation: 0,
-            maxDimension: 1800,
+            maxDimension: 2600,
           });
           finalSideUrl = res.dataUrl;
         }
@@ -1094,7 +1094,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     // Non-blocking multi-page capture: insert instant preview into temp draft memory immediately!
     const pageId = `page_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const filter = resolveFilterForMode(mode);
-    const defaultSharpness = 30;
+    const defaultSharpness = 60;
     const initialCorners: Quad = lockedCorners || FULL_FRAME_CORNERS;
 
     const placeholderPage: ScanPage = {
@@ -1256,13 +1256,13 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       const box = videoContainerRef.current;
 
       if (video && box && video.readyState >= 2 && video.videoWidth > 0) {
-        // Ultra-fast single-read 144px Center-Outward detection + temporal lock-prior + inline sharpness
+        // High-precision 220px Center-Outward detection (resolves paper-on-paper shadow creases cleanly)
         const lockedPrev =
           cornerDetectedRef.current && smoothedCornersRef.current
             ? smoothedCornersRef.current
             : undefined;
         const res = detectDocumentCornersFromSource(video, scratchCanvasRef.current!, {
-          maxSide: 144,
+          maxSide: 220,
           prevCorners: lockedPrev,
         });
         const isSharpNow = (res.sharpness ?? 20) >= 12;
@@ -1521,9 +1521,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           filter: autoWhiten ? 'magic' : 'original',
           brightness: 0,
           contrast: 0,
-          sharpness: 55,
+          sharpness: 60,
           rotation: 0,
-          maxDimension: 1800,
+          maxDimension: 2600,
         });
         return processed.dataUrl;
       };
@@ -1607,7 +1607,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         filter: 'original',
         brightness: 0,
         contrast: 0,
-        sharpness: 30,
+        sharpness: 60,
         rotation: 0,
         width: combined.width,
         height: combined.height,
@@ -1673,7 +1673,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         inkLayer: updated.inkLayer,
         brightness: updated.brightness,
         contrast: updated.contrast,
-        sharpness: updated.sharpness ?? 30,
+        sharpness: updated.sharpness ?? 60,
         rotation: updated.rotation,
       });
       updated.processedDataUrl = processed.dataUrl;
@@ -1702,7 +1702,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           inkLayer: nextInkLayer,
           brightness: p.brightness,
           contrast: p.contrast,
-          sharpness: p.sharpness ?? 30,
+          sharpness: p.sharpness ?? 60,
           rotation: p.rotation,
         });
         updatedAll.push({
@@ -4231,7 +4231,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => updateActivePage({ brightness: 0, contrast: 0, sharpness: 30 })}
+                      onClick={() => updateActivePage({ brightness: 0, contrast: 0, sharpness: 60 })}
                       className="text-xs font-semibold text-[#4ADE80] hover:underline"
                     >
                       Đặt lại
@@ -4248,14 +4248,14 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                 <label className="block space-y-1.5">
                   <div className="flex justify-between text-xs text-white/75">
                     <span>Độ sắc nét (Tăng nét chữ)</span>
-                    <span className="font-mono tabular-nums">{activePage.sharpness ?? 30}%</span>
+                    <span className="font-mono tabular-nums">{activePage.sharpness ?? 60}%</span>
                   </div>
                   <input
                     type="range"
                     min={0}
                     max={100}
                     step={5}
-                    value={activePage.sharpness ?? 30}
+                    value={activePage.sharpness ?? 60}
                     onChange={(e) => updateActivePage({ sharpness: Number(e.target.value) })}
                     className="w-full accent-[#4ADE80]"
                   />
