@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import jsQR from 'jsqr';
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -100,11 +101,12 @@ export const P2PTransferModal: React.FC<P2PTransferModalProps> = ({
   const [notebooks, setNotebooks] = useState<NoteBook[]>([]);
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | null>(null);
 
-  // Optional native BarcodeDetector QR scanner inside Guest tab
+  // Universal in-app camera QR scanner (works on iOS Safari, Android Chrome & Desktop via jsQR + BarcodeDetector)
   const [qrScanOpen, setQrScanOpen] = useState(false);
-  const [qrScanSupported, setQrScanSupported] = useState(false);
+  const [qrScanSupported, setQrScanSupported] = useState(true);
   const qrVideoRef = useRef<HTMLVideoElement | null>(null);
   const qrStreamRef = useRef<MediaStream | null>(null);
+  const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const sessionRef = useRef<PandaP2PSession | null>(null);
   const queuedAutoDocRef = useRef<SavedDocument | null>(null);
@@ -113,7 +115,9 @@ export const P2PTransferModal: React.FC<P2PTransferModalProps> = ({
   useBackHandler(open, onClose, 62);
 
   useEffect(() => {
-    setQrScanSupported(typeof window !== 'undefined' && 'BarcodeDetector' in window);
+    setQrScanSupported(
+      typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia)
+    );
   }, []);
 
   const stopQrCamera = useCallback(() => {
@@ -295,16 +299,28 @@ export const P2PTransferModal: React.FC<P2PTransferModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialJoinCode, initialDocToSend?.id]);
 
-  // Native BarcodeDetector QR camera loop when user taps "Quét mã QR bằng camera"
+  // Universal camera QR scanner loop (jsQR on offscreen canvas + native BarcodeDetector acceleration)
   useEffect(() => {
     if (!qrScanOpen) return;
     let cancelled = false;
-    let rafId = 0;
+    let timerId = 0;
+
+    const extractRoomCode = (raw: string): string | null => {
+      if (!raw) return null;
+      const matchParam = raw.match(/[?&]p2p=(\d{6})/);
+      if (matchParam?.[1]) return matchParam[1];
+      const matchDigits = raw.match(/\b(\d{6})\b/);
+      return matchDigits?.[1] ?? null;
+    };
 
     const runScanner = async () => {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' },
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
           audio: false,
         });
         if (cancelled) {
@@ -316,6 +332,7 @@ export const P2PTransferModal: React.FC<P2PTransferModalProps> = ({
           qrVideoRef.current.srcObject = stream;
           await qrVideoRef.current.play().catch(() => {});
         }
+
         const BarcodeDetectorCtor = (
           window as unknown as {
             BarcodeDetector?: new (opts: { formats: string[] }) => {
@@ -323,42 +340,81 @@ export const P2PTransferModal: React.FC<P2PTransferModalProps> = ({
             };
           }
         ).BarcodeDetector;
-        if (!BarcodeDetectorCtor) return;
-        const detector = new BarcodeDetectorCtor({ formats: ['qr_code'] });
+        const nativeDetector = BarcodeDetectorCtor
+          ? new BarcodeDetectorCtor({ formats: ['qr_code'] })
+          : null;
+
+        if (!qrCanvasRef.current) {
+          qrCanvasRef.current = document.createElement('canvas');
+        }
 
         const tick = async () => {
           if (cancelled || !qrVideoRef.current) return;
-          if (qrVideoRef.current.readyState >= 2) {
-            try {
-              const hits = await detector.detect(qrVideoRef.current);
-              for (const h of hits) {
-                const raw = h.rawValue || '';
-                const matchParam = raw.match(/[?&]p2p=(\d{6})/);
-                const matchDigits = raw.match(/\b(\d{6})\b/);
-                const foundCode = matchParam?.[1] || matchDigits?.[1];
-                if (foundCode) {
-                  stopQrCamera();
-                  startGuestSession(foundCode);
-                  return;
+          const video = qrVideoRef.current;
+          if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+            let foundCode: string | null = null;
+
+            // Fast path 1: Native hardware BarcodeDetector (Android Chrome / Edge)
+            if (nativeDetector) {
+              try {
+                const hits = await nativeDetector.detect(video);
+                for (const h of hits) {
+                  foundCode = extractRoomCode(h.rawValue || '');
+                  if (foundCode) break;
+                }
+              } catch {
+                // Fall through to universal jsQR
+              }
+            }
+
+            // Fast path 2: Universal jsQR canvas decoder (iOS Safari, iPad, Firefox, WebViews, Desktop)
+            if (!foundCode && qrCanvasRef.current) {
+              const scale = Math.min(1, 520 / Math.max(video.videoWidth, video.videoHeight));
+              const cw = Math.max(120, Math.round(video.videoWidth * scale));
+              const ch = Math.max(120, Math.round(video.videoHeight * scale));
+              const c = qrCanvasRef.current;
+              if (c.width !== cw || c.height !== ch) {
+                c.width = cw;
+                c.height = ch;
+              }
+              const ctx = c.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                ctx.drawImage(video, 0, 0, cw, ch);
+                const imgData = ctx.getImageData(0, 0, cw, ch);
+                const decoded = jsQR(imgData.data, cw, ch, {
+                  inversionAttempts: 'attemptBoth',
+                });
+                if (decoded?.data) {
+                  foundCode = extractRoomCode(decoded.data);
                 }
               }
-            } catch {
-              // ignore transient decode frame errors
+            }
+
+            if (foundCode) {
+              try {
+                navigator.vibrate?.(35);
+              } catch {
+                // ignore
+              }
+              stopQrCamera();
+              onNotify(`Đã quét mã QR phòng ${formatCodeSpaced(foundCode)} — đang kết nối!`);
+              startGuestSession(foundCode);
+              return;
             }
           }
-          rafId = window.setTimeout(tick, 180);
+          timerId = window.setTimeout(tick, 140);
         };
         tick();
       } catch {
         stopQrCamera();
-        onNotify('Không mở được camera quét QR — bạn hãy nhập 6 số trực tiếp nhé.');
+        onNotify('Không mở được camera (cần cấp quyền Camera) — bạn hãy nhập 6 số trực tiếp nhé.');
       }
     };
 
     runScanner();
     return () => {
       cancelled = true;
-      window.clearTimeout(rafId);
+      window.clearTimeout(timerId);
       if (qrStreamRef.current) {
         qrStreamRef.current.getTracks().forEach((t) => t.stop());
         qrStreamRef.current = null;
@@ -647,11 +703,11 @@ export const P2PTransferModal: React.FC<P2PTransferModalProps> = ({
                       maxLength={7}
                       className="w-full min-h-[60px] rounded-2xl bg-[#F7F9F5] border-2 border-[#DCE5D9] focus:border-[#2F855A] focus:bg-white text-center font-mono text-3xl font-extrabold tracking-[0.2em] text-[#1C2420] focus:outline-none"
                     />
-                    <div className="flex flex-wrap gap-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <button
                         type="submit"
                         disabled={normalizeRoomCode(joinInput).length !== 6 || connState === 'connecting'}
-                        className="flex-1 min-h-[46px] px-4 rounded-2xl bg-[#2F855A] hover:bg-[#246A47] disabled:opacity-45 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2"
+                        className="min-h-[46px] px-4 rounded-2xl bg-[#2F855A] hover:bg-[#246A47] disabled:opacity-45 text-white text-sm font-extrabold inline-flex items-center justify-center gap-2"
                       >
                         {connState === 'connecting' ? (
                           <Loader2 className="w-4 h-4 animate-spin" />
@@ -665,25 +721,33 @@ export const P2PTransferModal: React.FC<P2PTransferModalProps> = ({
                         <button
                           type="button"
                           onClick={() => setQrScanOpen((v) => !v)}
-                          className="min-h-[46px] px-4 rounded-2xl bg-[#EEF3EC] hover:bg-[#E2EAE0] text-[#1C2420] text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+                          className={`min-h-[46px] px-4 rounded-2xl text-sm font-extrabold inline-flex items-center justify-center gap-2 transition-colors ${
+                            qrScanOpen
+                              ? 'bg-[#1C2420] text-white'
+                              : 'bg-[#E6F4EC] hover:bg-[#D5ECDF] text-[#246A47] border border-[#2F855A]/25'
+                          }`}
                         >
-                          <Camera className="w-4 h-4 text-[#2F855A]" />
-                          <span>{qrScanOpen ? 'Tắt camera' : 'Quét QR'}</span>
+                          <Camera className="w-4 h-4" />
+                          <span>{qrScanOpen ? 'Đóng camera quét' : 'Mở camera quét QR'}</span>
                         </button>
                       )}
                     </div>
                   </form>
 
                   {qrScanOpen && (
-                    <div className="relative rounded-2xl overflow-hidden bg-black aspect-video max-h-60 mx-auto">
+                    <div className="relative rounded-2xl overflow-hidden bg-black aspect-[4/3] sm:aspect-video max-h-72 mx-auto">
                       <video
                         ref={qrVideoRef}
                         playsInline
+                        autoPlay
                         muted
                         className="w-full h-full object-cover"
                       />
-                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                        <div className="w-40 h-40 rounded-2xl border-2 border-[#4ADE80] shadow-[0_0_0_9999px_rgba(0,0,0,0.45)]" />
+                      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3">
+                        <div className="w-44 h-44 rounded-2xl border-2 border-[#4ADE80] shadow-[0_0_0_9999px_rgba(0,0,0,0.48)]" />
+                        <span className="rounded-full bg-black/75 px-3 py-1 text-[11px] font-bold text-[#4ADE80]">
+                          Đưa mã QR vào khung xanh — tự động kết nối
+                        </span>
                       </div>
                     </div>
                   )}
