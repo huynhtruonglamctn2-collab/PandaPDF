@@ -77,14 +77,17 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   const current = getCurrentBuildInfo();
   let hasWaitingWorker = false;
 
-  // 1. Proactively nudge any registered Service Worker to check for a newer script
+  // 1. Proactively nudge any registered Service Worker to check for a newer script.
+  // Only count a worker as a pending update when an ACTIVE worker is already controlling
+  // AND a genuinely newer WAITING worker is queued (never treat fresh first-time `installing`
+  // right after an update reload as another pending update!).
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
     const regs = await withTimeout(navigator.serviceWorker.getRegistrations(), 2500);
     if (regs && regs.length > 0) {
       await Promise.all(
         regs.map(async (reg) => {
           await withTimeout(reg.update(), 2500);
-          if (reg.waiting || reg.installing) {
+          if (reg.active && reg.waiting) {
             hasWaitingWorker = true;
           }
         })
@@ -92,7 +95,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
     }
   }
 
-  // 2. Fetch live /version.json bypassing every HTTP & Service Worker cache
+  // 2. Fetch live version.json bypassing every HTTP & Service Worker cache
   try {
     const base = import.meta.env.BASE_URL || '/';
     const url = `${window.location.origin}${base}version.json?_t=${Date.now()}`;
@@ -112,7 +115,21 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
         const remoteId = typeof data.buildId === 'string' ? data.buildId : '';
         const remoteTime = typeof data.buildTime === 'string' ? data.buildTime : '';
 
-        if (hasWaitingWorker || (remoteId && remoteId !== current.buildId)) {
+        const curNum = Number(current.buildId);
+        const remNum = Number(remoteId);
+        const hasValidNumericIds =
+          Number.isFinite(curNum) && curNum > 0 && Number.isFinite(remNum) && remNum > 0;
+
+        // Remote is strictly newer than current build (prevents CDN-lagged older version.json
+        // or identical buildId from causing an infinite update loop!)
+        const remoteIsNewer = hasValidNumericIds
+          ? remNum > curNum + 1000
+          : Boolean(remoteId && remoteId !== current.buildId);
+        const remoteMatchesCurrent = hasValidNumericIds
+          ? remNum <= curNum + 1000
+          : Boolean(remoteId && remoteId === current.buildId);
+
+        if (remoteIsNewer || (!remoteMatchesCurrent && hasWaitingWorker)) {
           const remoteFmt = remoteTime ? formatViDateTime(remoteTime) : undefined;
           return {
             status: 'update-available',
@@ -130,8 +147,7 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
           remoteBuildTime: remoteTime,
           remoteFormattedTime: remoteTime ? formatViDateTime(remoteTime) : current.formattedTime,
           hasWaitingWorker: false,
-          message:
-            'Bạn đang dùng phiên bản mới nhất. Nếu vừa chỉnh sửa trên AI Studio mà chưa thấy thay đổi, bạn vẫn có thể bấm "Cập nhật ngay" để ép tải lại sạch bộ nhớ đệm.',
+          message: `Bạn đang dùng phiên bản mới nhất (${current.formattedTime}). Không cần cập nhật thêm.`,
         };
       }
     }
@@ -150,13 +166,13 @@ export async function checkForAppUpdate(): Promise<UpdateCheckResult> {
   return {
     status: 'error',
     message:
-      'Không thể đọc thông tin phiên bản từ máy chủ, nhưng bạn vẫn có thể bấm "Cập nhật ngay" để xóa đệm cũ và tải lại ứng dụng.',
+      'Không thể đọc thông tin phiên bản từ máy chủ, nhưng bạn vẫn có thể bấm "Làm mới đệm" để tải lại sạch ứng dụng.',
   };
 }
 
 /**
  * Forces a clean app update on mobile PWA / browser without deleting user data.
- * Preserves IndexedDB (saved PDFs, scan drafts, custom fonts) & localStorage (settings, signatures).
+ * Preserves IndexedDB (saved PDFs, scan drafts, notebooks, custom fonts) & localStorage (settings, signatures).
  */
 export async function applyAppUpdate(
   onProgress?: (percent: number, label: string) => void
@@ -203,11 +219,12 @@ export async function applyAppUpdate(
     }
   }
 
-  // 3. Ping root HTML with no-store to prime the browser's network stack with the latest document
+  // 3. Ping app base HTML (respects GitHub Pages /PandaPDF/ subpath!) with no-store
   onProgress?.(88, 'Đang tải phiên bản mới nhất');
   try {
+    const base = import.meta.env.BASE_URL || '/';
     await withTimeout(
-      fetch(`${window.location.origin}/?_upd=${Date.now()}`, {
+      fetch(`${window.location.origin}${base}?_upd=${Date.now()}`, {
         cache: 'no-store',
         headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
       }),

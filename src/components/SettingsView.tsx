@@ -255,9 +255,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <RefreshCw className={`w-4 h-4 ${checkingUpdate || applyingUpdate ? 'animate-spin' : ''}`} />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-extrabold text-[#1C2420]">Cập nhật phần mềm</h3>
+              <div className="flex items-center flex-wrap gap-2">
+                <h3 className="text-sm font-extrabold text-[#1C2420]">Cập nhật phần mềm</h3>
+                {updateCheckResult?.status === 'up-to-date' && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#E6F4EC] text-[#246A47] text-[10px] font-extrabold">
+                    Đã là bản mới nhất
+                  </span>
+                )}
+                {updateCheckResult?.status === 'update-available' && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-extrabold">
+                    Có bản mới
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-[#56655C] mt-0.5 leading-relaxed">
-                Tải ngay phiên bản mới nhất sau khi chỉnh sửa trên máy tính. Toàn bộ tài liệu, chữ ký và cài đặt vẫn được giữ nguyên.
+                Tải ngay phiên bản mới nhất sau khi có cập nhật mới. Toàn bộ tài liệu, sổ ghi chú, chữ ký và cài đặt vẫn được giữ nguyên.
               </p>
               <div className="mt-1 text-[11px] font-mono tabular-nums text-[#56655C]">
                 Bản đang dùng: <span className="font-semibold text-[#1C2420]">{buildInfo.formattedTime}</span>
@@ -280,10 +292,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               type="button"
               disabled={checkingUpdate}
               onClick={handleApplyUpdate}
-              className="min-h-[42px] px-4 rounded-xl bg-[#2F855A] text-white text-xs font-bold hover:bg-[#246A47] active:scale-[0.98] disabled:opacity-60 inline-flex items-center justify-center gap-1.5 whitespace-nowrap flex-1 sm:flex-initial"
+              className={`min-h-[42px] px-4 rounded-xl text-xs font-bold active:scale-[0.98] disabled:opacity-60 inline-flex items-center justify-center gap-1.5 whitespace-nowrap flex-1 sm:flex-initial ${
+                updateCheckResult?.status === 'up-to-date'
+                  ? 'bg-[#EEF3EC] text-[#1C2420] hover:bg-[#E2EAE0]'
+                  : 'bg-[#2F855A] text-white hover:bg-[#246A47]'
+              }`}
             >
               <RefreshCw className="w-4 h-4" />
-              <span>Cập nhật ngay</span>
+              <span>
+                {updateCheckResult?.status === 'up-to-date' ? 'Làm mới bộ đệm' : 'Cập nhật ngay'}
+              </span>
             </button>
 
             <button
