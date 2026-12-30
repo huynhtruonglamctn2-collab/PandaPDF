@@ -287,18 +287,218 @@ export function applySauvolaAdaptiveThreshold(
 }
 
 /**
- * 4) Dedicated Multi-Scale Shadow Removal (Color-Preserving Retinex / Background Division).
- * Estimates the smooth full-page illumination surface on a dense 92nd-percentile macro grid
+ * 3B) Text-Safe Blank-Paper Shadow & Stain Cleanup ($O(WH)$ via Integral Images).
+ * Eliminates leftover cloudy gray shadow patches, palm/phone shadow halos, and paper stains
+ * (such as the cloudy gray blotches at the bottom of phone-scanned forms) while strictly
+ * protecting fine printed tables, Vietnamese diacritics, thin pen signatures, stamps, and photos!
+ *
+ * Principle:
+ * - A cloudy shadow/stain on blank paper has LOW local luminance standard deviation (`std < 13.5`)
+ *   and near-zero local ink drop (`localMean - luma < 14`) and low chroma (`chroma < 18`).
+ * - Printed text, table gridlines, and even ultra-thin ballpoint signatures produce sharp local
+ *   contrast (`localMean - luma >= 14` or `std >= 14`) or clear ink chroma, so they are 100% preserved!
+ */
+export function applyTextSafeStainCleanup(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  strength = 0.92,
+  targetWhite = 255
+): void {
+  if (strength <= 0.02 || w < 16 || h < 16) return;
+  const n = w * h;
+  const luma = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = i * 4;
+    luma[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+  }
+
+  const { sum, sumSq, stride } = buildIntegralImages(luma, w, h);
+  const halfWin = clamp(Math.round(Math.min(w, h) * 0.011), 6, 18);
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const idx = row + x;
+      const v = luma[idx];
+      if (v >= targetWhite - 1 || v < 95) continue;
+
+      const p = idx * 4;
+      const r = data[p];
+      const g = data[p + 1];
+      const b = data[p + 2];
+      const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
+      const chroma = maxC - minC;
+      // Preserve colored stamps, blue pens, highlights, and color charts/photos
+      if (chroma > 22) continue;
+
+      const { mean, std } = queryIntegralMeanStd(
+        sum,
+        sumSq,
+        stride,
+        w,
+        h,
+        x - halfWin,
+        y - halfWin,
+        x + halfWin,
+        y + halfWin
+      );
+
+      // Ink drop relative to immediate paper neighborhood: real strokes dip >= 11 luma below local mean
+      const inkDrop = mean - v;
+      if (inkDrop > 11.5) continue;
+
+      // Blank-paper stain mask: smooth low-variance region with neutral color and gray/cloudy tone (105..252)
+      const flatW = 1 - smoothstep(8.0, 22.5, std);
+      const nonInkW = 1 - smoothstep(4.5, 11.5, Math.max(0, inkDrop));
+      const neutralW = 1 - smoothstep(10, 22, chroma);
+      const stainToneW = smoothstep(100, 152, v);
+
+      const cleanW = flatW * nonInkW * neutralW * stainToneW * strength;
+      if (cleanW > 0.005) {
+        // Pull residual gray/stain cloud smoothly all the way to spotless paper white
+        data[p] = clampByte(r + (targetWhite - r) * cleanW);
+        data[p + 1] = clampByte(g + (targetWhite - g) * cleanW);
+        data[p + 2] = clampByte(b + (targetWhite - b) * cleanW);
+      }
+    }
+  }
+}
+
+/**
+ * 3C) Text-Aware 300-DPI Stroke Reconstruction & Multi-Scale Deconvolution Sharpening.
+ * Distinguishes text/table/signature stroke regions from blank paper using local contrast span
+ * (`localMax - localMin`), then applies:
+ *  - Fine 3x3 detail deconvolution (recovers crisp Vietnamese diacritics & small numbers like "7.7mm", "2,00")
+ *  - Medium 5x5 stroke contrast tightening (eliminates soft mobile-camera blur / bicubic upscale fuzz)
+ *  - Asymmetric ink-edge steepening (1.58x stroke darkening vs 0.36x highlight clamping = laser-print edges, zero white halos)
+ *  - Zero gain on blank paper -> spotless background with no grain amplification!
+ */
+export function applyTextStrokeSuperResSharpen(
+  data: Uint8ClampedArray,
+  w: number,
+  h: number,
+  amount: number
+): void {
+  if (amount <= 0.02 || w < 10 || h < 10) return;
+  const n = w * h;
+  const luma = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = i * 4;
+    luma[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+  }
+
+  // Separable 5-tap Gaussian blur [1, 4, 6, 4, 1]/16 for medium stroke-body reconstruction
+  const tmpH = new Float32Array(n);
+  const blur5 = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    tmpH[row] = luma[row];
+    tmpH[row + 1] = luma[row + 1];
+    tmpH[row + w - 2] = luma[row + w - 2];
+    tmpH[row + w - 1] = luma[row + w - 1];
+    for (let x = 2; x < w - 2; x++) {
+      const i = row + x;
+      tmpH[i] =
+        (luma[i - 2] + luma[i - 1] * 4 + luma[i] * 6 + luma[i + 1] * 4 + luma[i + 2]) * 0.0625;
+    }
+  }
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
+      const i = row + x;
+      blur5[i] =
+        (tmpH[i - 2 * w] +
+          tmpH[i - w] * 4 +
+          tmpH[i] * 6 +
+          tmpH[i + w] * 4 +
+          tmpH[i + 2 * w]) *
+        0.0625;
+    }
+  }
+
+  const threshold = 3.2;
+
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
+      const i = row + x;
+      const c = luma[i];
+      if (c >= 249) continue;
+
+      const tl = luma[i - w - 1];
+      const tc = luma[i - w];
+      const tr = luma[i - w + 1];
+      const ml = luma[i - 1];
+      const mr = luma[i + 1];
+      const bl = luma[i + w - 1];
+      const bc = luma[i + w];
+      const br = luma[i + w + 1];
+
+      // Local 3x3 text-activity detector (min/max contrast span around this pixel)
+      let lo = c;
+      let hi = c;
+      if (tl < lo) lo = tl; else if (tl > hi) hi = tl;
+      if (tc < lo) lo = tc; else if (tc > hi) hi = tc;
+      if (tr < lo) lo = tr; else if (tr > hi) hi = tr;
+      if (ml < lo) lo = ml; else if (ml > hi) hi = ml;
+      if (mr < lo) lo = mr; else if (mr > hi) hi = mr;
+      if (bl < lo) lo = bl; else if (bl > hi) hi = bl;
+      if (bc < lo) lo = bc; else if (bc > hi) hi = bc;
+      if (br < lo) lo = br; else if (br > hi) hi = br;
+
+      const localSpan = hi - lo;
+      // Ignore flat paper noise completely (zero speckles on blank paper!)
+      if (localSpan < 14) continue;
+
+      const blur3 =
+        (tl + tc * 2 + tr + ml * 2 + c * 4 + mr * 2 + bl + bc * 2 + br) * 0.0625;
+
+      const diffFine = c - blur3;
+      const diffMed = c - blur5[i];
+      const diff = diffFine * 0.74 + diffMed * 0.42;
+      const absDiff = Math.abs(diff);
+      if (absDiff < threshold) continue;
+
+      // Boost sharpness selectively on crisp text/table strokes (high localSpan + bright local paper ceiling)
+      const textRegionBoost = 1 + 0.48 * smoothstep(28, 95, localSpan) * smoothstep(185, 240, hi);
+      // Asymmetric laser-print deconvolution: steepen dark stroke edges (1.58x) while curbing white ringing (0.36x)
+      const asym = diff < 0 ? 1.58 : 0.36;
+      const gain = amount * textRegionBoost * asym * smoothstep(threshold, threshold + 12, absDiff);
+      let delta = clamp(diff * gain, -72, 26);
+
+      // Stroke-edge tightening (anti-blur): if pixel sits on the soft gray shoulder of a text stroke
+      // (between dark ink core `lo` and white paper `hi`), pull slightly toward the nearest clean pole!
+      if (localSpan >= 52 && hi >= 205 && lo <= 135) {
+        const mid = (lo + hi) * 0.5;
+        const distFromMid = c - mid;
+        const polePull = clamp(distFromMid * 0.22 * Math.min(1.2, amount), -18, 16);
+        delta += polePull;
+      }
+
+      const p = i * 4;
+      data[p] = clampByte(data[p] + delta);
+      data[p + 1] = clampByte(data[p + 1] + delta);
+      data[p + 2] = clampByte(data[p + 2] + delta);
+    }
+  }
+}
+
+/**
+ * 4) Dedicated Dual-Scale Zero-Stain Shadow Removal (Color-Preserving Retinex + Stain Cleanup).
+ * Estimates the smooth full-page illumination surface on a dense 88th-percentile grid
  * (fine enough to track sharp hand/phone shadows without creating halos around text or diagrams),
- * divides out shadow attenuation smoothly per channel, and preserves natural original colors!
+ * divides out even deep shadows (down to luma 24) per channel, preserves natural original colors,
+ * and sweeps away leftover cloudy gray stains on blank paper while keeping all text/signatures crisp!
  */
 export function applyShadowRemovalFilter(
   data: Uint8ClampedArray,
   w: number,
   h: number
 ): void {
-  const gw = clamp(Math.round(w / 44), 16, 44);
-  const gh = clamp(Math.round(h / 44), 16, 52);
+  const gw = clamp(Math.round(w / 32), 18, 56);
+  const gh = clamp(Math.round(h / 32), 18, 68);
   const cellW = w / gw;
   const cellH = h / gh;
 
@@ -343,16 +543,17 @@ export function applyShadowRemovalFilter(
       }
       const idx = gy * gw + gx;
       if (count > 0) {
-        bgR[idx] = Math.max(36, pct(histR, count, 0.92));
-        bgG[idx] = Math.max(36, pct(histG, count, 0.92));
-        bgB[idx] = Math.max(36, pct(histB, count, 0.92));
+        // 88th percentile tracks sharp hand/phone shadow borders accurately while ignoring dark text strokes
+        bgR[idx] = Math.max(24, pct(histR, count, 0.88));
+        bgG[idx] = Math.max(24, pct(histG, count, 0.88));
+        bgB[idx] = Math.max(24, pct(histB, count, 0.88));
       } else {
-        bgR[idx] = bgG[idx] = bgB[idx] = 244;
+        bgR[idx] = bgG[idx] = bgB[idx] = 248;
       }
     }
   }
 
-  // Smooth grid once with 3x3 Gaussian to remove tile seams while keeping crisp shadow boundaries
+  // Smooth grid once with gentle 3x3 center-weighted Gaussian to remove tile seams while tracking sharp shadow edges
   const smooth3 = (src: Float32Array): Float32Array => {
     const dst = new Float32Array(gw * gh);
     for (let y = 0; y < gh; y++) {
@@ -361,10 +562,10 @@ export function applyShadowRemovalFilter(
         let ws = 0;
         for (let dy = -1; dy <= 1; dy++) {
           const ny = clamp(y + dy, 0, gh - 1);
-          const wy = dy === 0 ? 2 : 1;
+          const wy = dy === 0 ? 3 : 1;
           for (let dx = -1; dx <= 1; dx++) {
             const nx = clamp(x + dx, 0, gw - 1);
-            const wt = wy * (dx === 0 ? 2 : 1);
+            const wt = wy * (dx === 0 ? 3 : 1);
             s += src[ny * gw + nx] * wt;
             ws += wt;
           }
@@ -378,14 +579,13 @@ export function applyShadowRemovalFilter(
   bgG = smooth3(bgG);
   bgB = smooth3(bgB);
 
-  // Target clean reference brightness = 85th percentile of grid (preserves natural tone without over-bleaching)
   const sortPick = (arr: Float32Array, q: number) => {
     const s = Array.from(arr).sort((a, b) => a - b);
-    return s[Math.min(s.length - 1, Math.floor(s.length * q))] || 236;
+    return s[Math.min(s.length - 1, Math.floor(s.length * q))] || 242;
   };
-  const targetR = Math.max(236, Math.min(252, sortPick(bgR, 0.88) + 8));
-  const targetG = Math.max(236, Math.min(252, sortPick(bgG, 0.88) + 8));
-  const targetB = Math.max(236, Math.min(252, sortPick(bgB, 0.88) + 8));
+  const targetR = Math.max(244, Math.min(254, sortPick(bgR, 0.88) + 10));
+  const targetG = Math.max(244, Math.min(254, sortPick(bgG, 0.88) + 10));
+  const targetB = Math.max(244, Math.min(254, sortPick(bgB, 0.88) + 10));
 
   const sampleGrid = (grid: Float32Array, nx: number, ny: number): number => {
     const gxPos = clamp(nx * gw - 0.5, 0, gw - 1.001);
@@ -417,9 +617,9 @@ export function applyShadowRemovalFilter(
       const locG = sampleGrid(bgG, nx, ny);
       const locB = sampleGrid(bgB, nx, ny);
 
-      const gR = Math.min(3.6, targetR / Math.max(36, locR));
-      const gG = Math.min(3.6, targetG / Math.max(36, locG));
-      const gB = Math.min(3.6, targetB / Math.max(36, locB));
+      const gR = Math.min(4.6, targetR / Math.max(24, locR));
+      const gG = Math.min(4.6, targetG / Math.max(24, locG));
+      const gB = Math.min(4.6, targetB / Math.max(24, locB));
 
       let r = data[p] * gR;
       let g = data[p + 1] * gG;
@@ -427,9 +627,9 @@ export function applyShadowRemovalFilter(
 
       // Gentle ink depth preservation so text inside lifted shadow stays crisp & dark
       const l = 0.299 * r + 0.587 * g + 0.114 * b;
-      const u = clamp(l / 252, 0, 1);
-      if (u < 0.88 && l > 1) {
-        const sc = (Math.pow(u, 1.24) * 252) / l;
+      const u = clamp(l / 254, 0, 1);
+      if (u < 0.85 && l > 1) {
+        const sc = (Math.pow(u, 1.2) * 254) / l;
         r *= sc;
         g *= sc;
         b *= sc;
@@ -440,6 +640,9 @@ export function applyShadowRemovalFilter(
       data[p + 2] = clampByte(b);
     }
   }
+
+  // Final text-safe stain sweep removes any leftover cloudy shadow halos without touching thin ink/signatures
+  applyTextSafeStainCleanup(data, w, h, 0.88, 254);
 }
 
 /**

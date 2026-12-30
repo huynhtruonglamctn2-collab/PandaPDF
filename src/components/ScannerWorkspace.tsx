@@ -1120,7 +1120,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         }
 
         const filter = resolveFilterForMode(mode);
-        const defaultSharpness = 60;
+        const defaultSharpness = 68;
         const autoDenoise = cvFlagsRef.current.enableAutoDenoise;
         const processed = await processScanPage({
           originalDataUrl: dataUrl,
@@ -1281,7 +1281,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       ? retakingId!
       : `page_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const filter = resolveFilterForMode(mode);
-    const defaultSharpness = 60;
+    const defaultSharpness = 68;
     const initialCorners: Quad = lockedCorners || FULL_FRAME_CORNERS;
 
     const placeholderPage: ScanPage = {
@@ -1534,6 +1534,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     let cvTimer: number | null = null;
     let rafId = 0;
     let lastRafTime = performance.now();
+    let trackCycle = 0;
 
     const runCvTick = () => {
       if (cancelled) return;
@@ -1553,6 +1554,12 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           cornerDetectedRef.current && smoothedCornersRef.current
             ? smoothedCornersRef.current
             : undefined;
+        const firmlyLocked =
+          Boolean(lockedPrev) &&
+          activeFlags.enableTemporalTracking &&
+          trackerRef.current.isFirmlyLocked();
+        const isTrackOnlyTick = firmlyLocked && trackCycle % 5 !== 4;
+        trackCycle = firmlyLocked ? trackCycle + 1 : 0;
 
         const { result, frameRgba, frameW, frameH } = detectDocumentCornersWithFrame(
           video,
@@ -1561,6 +1568,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             maxSide: 240,
             seedPoint: selectedSheetSeedRef.current ?? undefined,
             prevCorners: lockedPrev,
+            trackingLocked: firmlyLocked,
+            trackOnly: isTrackOnlyTick,
+            refineSearchPct: firmlyLocked ? 0.018 : 0.028,
             plasticSleeve: mode === 'plastic-sleeve',
             detectionMode: detMode,
             flags: activeFlags,
@@ -1638,12 +1648,17 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
               (sum, pt, i) => sum + Math.hypot(pt.x - curr[i].x, pt.y - curr[i].y),
               0
             ) / 4;
-          const speed = avgDist < 0.006 ? 8 : avgDist < 0.03 ? 18 : 30;
-          const t = 1 - Math.exp(-dt * speed);
-          nextDisplay = displayTarget.map((pt, i) => ({
-            x: curr[i].x + (pt.x - curr[i].x) * t,
-            y: curr[i].y + (pt.y - curr[i].y) * t,
-          })) as Quad;
+          // Sub-pixel deadband prevents visual shimmer when wireframe is locked steady
+          if (avgDist < 0.0016) {
+            nextDisplay = curr;
+          } else {
+            const speed = avgDist < 0.008 ? 6 : avgDist < 0.03 ? 14 : 24;
+            const t = 1 - Math.exp(-dt * speed);
+            nextDisplay = displayTarget.map((pt, i) => ({
+              x: curr[i].x + (pt.x - curr[i].x) * t,
+              y: curr[i].y + (pt.y - curr[i].y) * t,
+            })) as Quad;
+          }
         }
 
         renderedDisplayCornersRef.current = nextDisplay;

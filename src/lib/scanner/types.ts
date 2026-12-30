@@ -82,6 +82,12 @@ export interface ScannerDetectionOptions {
   seedPoint?: CornerPoint;
   /** Previously locked corners for temporal continuity prior */
   prevCorners?: Quad;
+  /** True when the live tracker has firmly locked onto prevCorners (raises sticky hysteresis) */
+  trackingLocked?: boolean;
+  /** Fast Lock & Track frame: refine & score prevCorners locally first, falling back to full search only if lock is lost */
+  trackOnly?: boolean;
+  /** Override Stage-4 subpixel edge refitting search radius (default 0.032; tighter 0.018 when live-locked) */
+  refineSearchPct?: number;
   /** Glossy plastic sleeve glare-suppression mode */
   plasticSleeve?: boolean;
   /** Per-module algorithm toggles for comparison & tuning */
@@ -134,6 +140,8 @@ export interface AutoCaptureEvaluation {
   /** Smoothed display-ready corners (null when not locked) */
   smoothedCorners: Quad | null;
   locked: boolean;
+  /** True once corners have stayed locked >= 4 frames so camera can switch to Lock & Track Mode */
+  firmlyLocked?: boolean;
   cornerStability: number; // 0..1 (1 = rock steady)
   motionScore: number;
 }

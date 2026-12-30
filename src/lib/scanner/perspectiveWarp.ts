@@ -53,7 +53,7 @@ export function resolveWarpOutputSize(
     maxDimension?: number;
   }
 ): { outW: number; outH: number; estimatedAspect: number } {
-  const maxDimension = options?.maxDimension ?? 2800;
+  const maxDimension = options?.maxDimension ?? 3508;
   const aspectPreset = options?.aspectPreset ?? 'auto';
   const mode = options?.detectionMode ?? 'document';
 
@@ -98,11 +98,12 @@ export function resolveWarpOutputSize(
   }
 
   const rawLong = Math.max(outW, outH);
-  // Preserve fine text resolution when document occupies a smaller area of a high-res shot
-  const minTargetLong = maxDimension > 800 ? Math.min(maxDimension, 1800) : 0;
+  // Target 250-300 DPI effective text density (~2560-3508px long edge for A4) via Catmull-Rom bicubic super-sampling
+  // so small tables & Vietnamese diacritics from 1080p webcams reconstruct crisply!
+  const minTargetLong = maxDimension > 1000 ? Math.min(maxDimension, 2560) : 0;
   let outScale = Math.min(1, maxDimension / rawLong);
   if (minTargetLong > 0 && rawLong < minTargetLong) {
-    outScale = Math.min(2.2, minTargetLong / rawLong);
+    outScale = Math.min(2.4, minTargetLong / rawLong);
   }
 
   return {

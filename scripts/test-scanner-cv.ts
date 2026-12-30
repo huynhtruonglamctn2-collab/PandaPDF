@@ -9,6 +9,8 @@ import {
   applySauvolaAdaptiveThreshold,
   applyScreenEnhanceFilter,
   applyShadowRemovalFilter,
+  applyTextSafeStainCleanup,
+  applyTextStrokeSuperResSharpen,
   computeNormalizedHomography,
   computeQuadIoU,
   detectDocumentInRgba,
@@ -1031,7 +1033,173 @@ function runWarpAndEnhancementBenchmarks() {
     `  [${screenOk ? 'PASS' : 'FAIL'}] Screen Enhance (Dark Slide preservation): background luma=${cornerLuma} (<80 preserved)`
   );
 
-  return shadowOk && denoiseOk && claheOk && sauvolaOk && screenOk;
+  // 7) Lock & Track Anti-Oscillation (A <-> B alternating jump rejection + fast trackOnly speed)
+  const oscTracker = new TemporalCornerTracker({ holdDurationMs: 500, cooldownMs: 100 });
+  const quadA: Quad = [
+    { x: 0.14, y: 0.12 },
+    { x: 0.86, y: 0.13 },
+    { x: 0.85, y: 0.88 },
+    { x: 0.15, y: 0.87 },
+  ];
+  const quadB: Quad = [
+    { x: 0.07, y: 0.08 },
+    { x: 0.93, y: 0.08 },
+    { x: 0.92, y: 0.92 },
+    { x: 0.08, y: 0.92 },
+  ];
+  const mkDet = (q: Quad) => ({
+    corners: q,
+    detected: true,
+    confidence: 0.94,
+    documentScore: 0.88,
+    detectionMode: 'document' as ScanDetectionMode,
+    quality: { sharpness: 42, glareRatio: 0.01, meanBrightness: 215, motionScore: 0.8, occlusionRatio: 0.02, noiseLevel: 2 },
+    processingMs: 10,
+    sharpness: 42,
+    glareRatio: 0.01,
+  });
+  // Lock cleanly onto quadA for 5 frames
+  for (let i = 0; i < 5; i++) {
+    oscTracker.update(mkDet(quadA), { autoCaptureEnabled: false, nowMs: 1000 + i * 65 });
+  }
+  const firmlyLockedOk = oscTracker.isFirmlyLocked();
+  // Inject alternating 2-frame B bursts (A <-> B flicker on real phone cameras!) -> must NOT break lock to B!
+  let maxDriftFromA = 0;
+  for (let k = 0; k < 12; k++) {
+    const feed = k % 3 === 0 || k % 3 === 1 ? quadB : quadA;
+    const ev = oscTracker.update(mkDet(feed), { autoCaptureEnabled: false, nowMs: 1400 + k * 65 });
+    if (ev.smoothedCorners) {
+      const err = quadCornerError(ev.smoothedCorners, quadA).max;
+      if (err > maxDriftFromA) maxDriftFromA = err;
+    }
+  }
+  // Verify fast-path trackOnly detection on cluttered scene
+  const trackLive = downsampleRgba(SCENARIOS[4].build(), 240);
+  const searchRes = detectDocumentInRgba(trackLive.data, trackLive.w, trackLive.h, {
+    detectionMode: 'document',
+  });
+  const trackRes = detectDocumentInRgba(trackLive.data, trackLive.w, trackLive.h, {
+    detectionMode: 'document',
+    prevCorners: searchRes.corners,
+    trackingLocked: true,
+    trackOnly: true,
+    refineSearchPct: 0.018,
+  });
+  const lockTrackOk =
+    firmlyLockedOk &&
+    maxDriftFromA < 0.015 &&
+    trackRes.detected &&
+    computeQuadIoU(trackRes.corners, searchRes.corners) > 0.96;
+  console.log(
+    `  [${lockTrackOk ? 'PASS' : 'FAIL'}] Lock & Track Anti-Oscillation: firmlyLocked=${firmlyLockedOk}, maxFlickerDrift=${(maxDriftFromA * 100).toFixed(2)}% (<1.5%), trackOnly=${trackRes.processingMs.toFixed(1)}ms vs full=${searchRes.processingMs.toFixed(1)}ms`
+  );
+
+  // 8) Bottom-Edge Palm Shadow Blotch Removal (mirrors user's real warehouse form scan!)
+  const palmDoc = createDocumentTexture(420, 560, 'dense-table');
+  // Clear lower blank signature/footer zone (y >= 340) like a real warehouse voucher form
+  for (let y = 340; y < palmDoc.h; y++) {
+    for (let x = 0; x < palmDoc.w; x++) {
+      const p = (y * palmDoc.w + x) * 4;
+      palmDoc.data[p] = 242;
+      palmDoc.data[p + 1] = 241;
+      palmDoc.data[p + 2] = 238;
+    }
+  }
+  // Draw thin handwritten signature stroke across lower middle & dark semi-circular palm shadow at bottom edge
+  for (let x = 110; x < 310; x++) {
+    const sy = Math.round(375 + Math.sin((x - 110) * 0.065) * 14);
+    for (let dy = -1; dy <= 1; dy++) {
+      const p = ((sy + dy) * palmDoc.w + x) * 4;
+      palmDoc.data[p] = 32;
+      palmDoc.data[p + 1] = 36;
+      palmDoc.data[p + 2] = 48;
+    }
+  }
+  for (let y = 415; y < 560; y++) {
+    for (let x = 0; x < palmDoc.w; x++) {
+      const dx = (x - 210) / 115;
+      const dy = (y - 560) / 135;
+      const d = Math.hypot(dx, dy);
+      if (d < 1.15) {
+        const att = 0.52 + 0.48 * Math.min(1, Math.max(0, (d - 0.35) / 0.8));
+        const p = (y * palmDoc.w + x) * 4;
+        palmDoc.data[p] = Math.round(palmDoc.data[p] * att);
+        palmDoc.data[p + 1] = Math.round(palmDoc.data[p + 1] * att);
+        palmDoc.data[p + 2] = Math.round(palmDoc.data[p + 2] * att);
+      }
+    }
+  }
+  const palmOut = new Uint8ClampedArray(palmDoc.data);
+  applyShadowRemovalFilter(palmOut, palmDoc.w, palmDoc.h);
+  applyTextSafeStainCleanup(palmOut, palmDoc.w, palmDoc.h, 0.94, 255);
+  // Measure bottom palm shadow zone (should be spotless white >= 249!) AND signature stroke (must stay dark <= 95!)
+  let stainSum = 0;
+  let stainCnt = 0;
+  for (let y = 465; y < 550; y += 2) {
+    for (let x = 140; x < 280; x += 2) {
+      const p = (y * palmDoc.w + x) * 4;
+      stainSum += 0.299 * palmOut[p] + 0.587 * palmOut[p + 1] + 0.114 * palmOut[p + 2];
+      stainCnt++;
+    }
+  }
+  const stainMean = stainSum / Math.max(1, stainCnt);
+  let sigMin = 255;
+  for (let x = 120; x < 300; x += 3) {
+    const sy = Math.round(375 + Math.sin((x - 110) * 0.065) * 14);
+    const p = (sy * palmDoc.w + x) * 4;
+    const l = 0.299 * palmOut[p] + 0.587 * palmOut[p + 1] + 0.114 * palmOut[p + 2];
+    if (l < sigMin) sigMin = l;
+  }
+  const palmOk = stainMean >= 249 && sigMin <= 95;
+  console.log(
+    `  [${palmOk ? 'PASS' : 'FAIL'}] Bottom Palm-Shadow Stain Cleanup: shadowZoneLuma=${stainMean.toFixed(1)} (>=249 spotless), thinSignatureLuma=${sigMin.toFixed(0)} (<=95 preserved)`
+  );
+
+  // 9) 300-DPI Text-Aware Stroke Super-Resolution Sharpening (sharpens blurred text with ZERO paper noise!)
+  const sharpSrc = createDocumentTexture(400, 520, 'dense-table');
+  // Simulate soft mobile-camera blur via 3x3 box blur
+  const blurred = new Uint8ClampedArray(sharpSrc.data);
+  for (let y = 1; y < sharpSrc.h - 1; y++) {
+    for (let x = 1; x < sharpSrc.w - 1; x++) {
+      let rs = 0, gs = 0, bs = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const p = ((y + dy) * sharpSrc.w + (x + dx)) * 4;
+          rs += sharpSrc.data[p];
+          gs += sharpSrc.data[p + 1];
+          bs += sharpSrc.data[p + 2];
+        }
+      }
+      const p = (y * sharpSrc.w + x) * 4;
+      blurred[p] = rs / 9;
+      blurred[p + 1] = gs / 9;
+      blurred[p + 2] = bs / 9;
+    }
+  }
+  const lapEnergy = (buf: Uint8ClampedArray, w: number, h: number, y0: number, y1: number) => {
+    let sum = 0, cnt = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = 20; x < w - 20; x++) {
+        const i = (y * w + x) * 4;
+        const c = buf[i];
+        const lap = Math.abs(4 * c - buf[i - 4] - buf[i + 4] - buf[i - w * 4] - buf[i + w * 4]);
+        sum += lap;
+        cnt++;
+      }
+    }
+    return sum / Math.max(1, cnt);
+  };
+  const sharpOut = new Uint8ClampedArray(blurred);
+  applyTextStrokeSuperResSharpen(sharpOut, sharpSrc.w, sharpSrc.h, 1.15);
+  const textSharpBefore = lapEnergy(blurred, sharpSrc.w, sharpSrc.h, 80, 420);
+  const textSharpAfter = lapEnergy(sharpOut, sharpSrc.w, sharpSrc.h, 80, 420);
+  const marginNoiseAfter = lapEnergy(sharpOut, sharpSrc.w, sharpSrc.h, 4, 24);
+  const superResOk = textSharpAfter > textSharpBefore * 1.4 && marginNoiseAfter < 0.8;
+  console.log(
+    `  [${superResOk ? 'PASS' : 'FAIL'}] 300-DPI Text Super-Res Sharpen: textClarity ${textSharpBefore.toFixed(1)} -> ${textSharpAfter.toFixed(1)} (+${(((textSharpAfter / Math.max(0.1, textSharpBefore)) - 1) * 100).toFixed(0)}%), blankMarginNoise=${marginNoiseAfter.toFixed(2)}`
+  );
+
+  return shadowOk && denoiseOk && claheOk && sauvolaOk && screenOk && lockTrackOk && palmOk && superResOk;
 }
 
 const det = runDetectionBenchmarks();

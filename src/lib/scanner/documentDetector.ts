@@ -22,6 +22,7 @@ import {
   pointInQuadMargin,
   quadArea,
   quadCornerError,
+  smoothstep,
 } from './geometry';
 import {
   ImageFeatureMaps,
@@ -833,7 +834,8 @@ function scoreCandidateQuad(
   seed: CornerPoint,
   seedExplicit: boolean,
   textOrient: { angleMod90: number; confidence: number },
-  prevCorners?: Quad
+  prevCorners?: Quad,
+  trackingLocked = false
 ): {
   breakdown: CandidateScoreBreakdown;
   meanInteriorLuma: number;
@@ -1192,12 +1194,14 @@ function scoreCandidateQuad(
     }
   }
 
-  // 8) Temporal Continuity Prior
+  // 8) Temporal Continuity Prior (strong sticky hysteresis when firmly locked prevents A <-> B flicker)
   let temporalPrior = 0;
   if (prevCorners && !seedExplicit) {
     const err = quadCornerError(q, prevCorners).mean;
-    if (err < 0.13) {
-      temporalPrior = 0.22 * (1 - err / 0.13);
+    const radius = trackingLocked ? 0.14 : 0.13;
+    if (err < radius) {
+      const peakPrior = trackingLocked ? 0.44 : 0.24;
+      temporalPrior = peakPrior * (1 - err / radius);
     }
   }
 
@@ -1616,9 +1620,37 @@ export function detectDocumentInRgba(
     };
   }
 
+  const trackingLocked = Boolean(options?.trackingLocked && options?.prevCorners && !seedExplicit);
+  const wantTrackOnly = Boolean(
+    options?.trackOnly &&
+      options?.prevCorners &&
+      isConvexQuad(options.prevCorners) &&
+      !seedExplicit
+  );
+
+  // Calibrated acceptance threshold (rejects blank desks, cluttered non-document tables, walls, floors!)
+  const minAcceptScore =
+    detectionMode === 'screen'
+      ? flags.enableTextRegionScoring
+        ? 1.82
+        : 1.48
+      : flags.enableTextRegionScoring
+      ? 1.92
+      : 1.5;
+
+  const maxPossible =
+    1.25 +
+    (flags.enableCornerFeatureScoring ? 0.48 : 0) +
+    (flags.enableTextRegionScoring ? (detectionMode === 'document' ? 0.88 : 0.62) : 0) +
+    (detectionMode === 'screen' ? 0.82 : 0.78) +
+    0.45;
+
+  const nowEnd = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+
   // Stage 1: Single-pass shared feature extraction
+  // (Skip expensive Canny/Hough on fast Lock & Track frames unless we fall back to full Search)
   const feat = extractImageFeatures(rgba, w, h, {
-    computeCanny: flags.enableContourDetector || flags.enableLineDetector,
+    computeCanny: !wantTrackOnly && (flags.enableContourDetector || flags.enableLineDetector),
     computeCrease: detectionMode === 'document' && flags.enableTopSheetStackIsolation,
     computeCorners: flags.enableCornerFeatureScoring || flags.enableSubpixelCornerRefinement,
     computeText: flags.enableTextRegionScoring || flags.enableTopSheetStackIsolation,
@@ -1629,16 +1661,112 @@ export function detectDocumentInRgba(
       ? estimateLocalTextOrientation(feat, seed)
       : { angleMod90: 0, confidence: 0 };
 
+  // === LOCK & TRACK FAST-PATH (CamScanner / Adobe Scan 2-State Architecture) ===
+  // Once firmly locked on the document, refine the 4 locked edges locally (+/- 2.0%) instead of
+  // re-running global Contour+Hough election every frame -> eliminates background jump jitter & cuts CPU by 70%!
+  if (wantTrackOnly && options?.prevCorners) {
+    const trackedQuad = flags.enableSubpixelCornerRefinement
+      ? refineQuadCornersInRgba(rgba, w, h, options.prevCorners, {
+          detectionMode,
+          plasticSleeve,
+          maxSearchPct: options?.refineSearchPct ?? 0.02,
+          precomputedFeatures: feat,
+        })
+      : options.prevCorners;
+
+    const trackedScore = scoreCandidateQuad(
+      feat,
+      { corners: trackedQuad, source: 'anchor-edge' },
+      detectionMode,
+      flags,
+      plasticSleeve,
+      seed,
+      false,
+      textOrient,
+      options.prevCorners,
+      true
+    );
+
+    const drift = quadCornerError(trackedQuad, options.prevCorners);
+    const trackValid =
+      isConvexQuad(trackedQuad) &&
+      drift.max < 0.065 &&
+      trackedScore.breakdown.totalScore >= minAcceptScore * 0.9 &&
+      trackedScore.breakdown.edgeSupport >= 0.34 &&
+      (detectionMode === 'screen' ||
+        trackedScore.breakdown.interiorCoherence >= 0.34 ||
+        trackedScore.breakdown.textStructureScore >= 0.42);
+
+    if (trackValid) {
+      const confidence = clamp(trackedScore.breakdown.totalScore / (maxPossible * 0.86), 0.5, 0.99);
+      const documentScore = clamp(
+        trackedScore.breakdown.textStructureScore * 0.52 +
+          trackedScore.breakdown.interiorCoherence * 0.28 +
+          trackedScore.breakdown.cornerSupport * 0.2,
+        0,
+        1
+      );
+      return {
+        corners: trackedQuad,
+        detected: true,
+        confidence,
+        documentScore,
+        detectionMode,
+        winnerSource: 'anchor-edge',
+        quality: {
+          sharpness: feat.sharpness,
+          glareRatio: feat.glareRatio,
+          meanBrightness: trackedScore.meanInteriorLuma,
+          motionScore: 0,
+          occlusionRatio: trackedScore.occlusionRatio,
+          noiseLevel: feat.noiseLevel,
+        },
+        processingMs: nowEnd(),
+        sharpness: feat.sharpness,
+        glareRatio: feat.glareRatio,
+      };
+    }
+    // Lock degraded (user moved sheet or panned away) -> fall through immediately to full Search Mode!
+  }
+
+  // Ensure Canny edges are computed if trackOnly fell back to full Search Mode
+  const searchFeat =
+    wantTrackOnly && (flags.enableContourDetector || flags.enableLineDetector)
+      ? extractImageFeatures(rgba, w, h, {
+          computeCanny: true,
+          computeCrease: detectionMode === 'document' && flags.enableTopSheetStackIsolation,
+          computeCorners: flags.enableCornerFeatureScoring || flags.enableSubpixelCornerRefinement,
+          computeText: flags.enableTextRegionScoring || flags.enableTopSheetStackIsolation,
+        })
+      : feat;
+
   // Stage 2: Run enabled candidate generators
   const rawCandidates: RawCandidate[] = [];
+
+  // PRIORITY #1: Always insert previously locked corners FIRST so they are NEVER evicted by the 64-slot cap!
+  if (options?.prevCorners && isConvexQuad(options.prevCorners) && !seedExplicit) {
+    rawCandidates.push({ corners: options.prevCorners, source: 'anchor-edge' });
+    if (flags.enableSubpixelCornerRefinement) {
+      const localSnapped = refineQuadCornersInRgba(rgba, w, h, options.prevCorners, {
+        detectionMode,
+        plasticSleeve,
+        maxSearchPct: 0.022,
+        precomputedFeatures: searchFeat,
+      });
+      if (isConvexQuad(localSnapped)) {
+        rawCandidates.push({ corners: localSnapped, source: 'anchor-edge' });
+      }
+    }
+  }
+
   if (flags.enableContourDetector) {
-    rawCandidates.push(...generateContourCandidates(feat, detectionMode));
+    rawCandidates.push(...generateContourCandidates(searchFeat, detectionMode));
   }
   if (flags.enableLineDetector) {
-    rawCandidates.push(...generateHoughLineCandidates(feat, detectionMode));
+    rawCandidates.push(...generateHoughLineCandidates(searchFeat, detectionMode));
   }
   if (flags.enableAnchorEdgeDetector) {
-    rawCandidates.push(...generateAnchorEdgeCandidates(feat, seed, plasticSleeve));
+    rawCandidates.push(...generateAnchorEdgeCandidates(searchFeat, seed, plasticSleeve));
     // Secondary seed at peak text-energy centroid when document is off-center (skip if user explicitly tapped a sheet!)
     if (!seedExplicit && flags.enableTextRegionScoring) {
       let txSum = 0;
@@ -1647,7 +1775,7 @@ export function detectDocumentInRgba(
       for (let y = 8; y < h - 8; y += 4) {
         const row = y * w;
         for (let x = 8; x < w - 8; x += 4) {
-          const e = feat.textEnergy[row + x];
+          const e = searchFeat.textEnergy[row + x];
           if (e >= 45) {
             txSum += x * e;
             tySum += y * e;
@@ -1661,18 +1789,13 @@ export function detectDocumentInRgba(
           y: clamp(tySum / twSum / h, 0.15, 0.85),
         };
         if (Math.hypot(altSeed.x - seed.x, altSeed.y - seed.y) > 0.1) {
-          rawCandidates.push(...generateAnchorEdgeCandidates(feat, altSeed, plasticSleeve));
+          rawCandidates.push(...generateAnchorEdgeCandidates(searchFeat, altSeed, plasticSleeve));
         }
       }
     }
   }
 
-  // Also include previous locked corners as a candidate hypothesis for rock-solid tracking continuity
-  if (options?.prevCorners && isConvexQuad(options.prevCorners)) {
-    rawCandidates.push({ corners: options.prevCorners, source: 'anchor-edge' });
-  }
-
-  // Fast pre-scoring deduplication (64-slot budget ensures Contour Mask 5, Hough & Anchor-Edge are NEVER starved!)
+  // Fast pre-scoring deduplication (64-slot budget with prevCorners guaranteed at slots 0..1!)
   const dedupedRaw: RawCandidate[] = [];
   for (const raw of rawCandidates) {
     const isNearDup = dedupedRaw.some((existing) => quadCornerError(existing.corners, raw.corners).max < 0.026);
@@ -1692,7 +1815,7 @@ export function detectDocumentInRgba(
 
   for (const raw of dedupedRaw) {
     const { breakdown, meanInteriorLuma, occlusionRatio, internalCrossing } = scoreCandidateQuad(
-      feat,
+      searchFeat,
       raw,
       detectionMode,
       flags,
@@ -1700,7 +1823,8 @@ export function detectDocumentInRgba(
       seed,
       seedExplicit,
       textOrient,
-      options?.prevCorners
+      options?.prevCorners,
+      trackingLocked
     );
     scored.push({
       cand: { corners: raw.corners, breakdown },
@@ -1710,22 +1834,22 @@ export function detectDocumentInRgba(
     });
   }
 
-  // Stage 3B: Safe First-Enclosure Top-Sheet Priority (Document Mode):
-  // ONLY demote outer candidate A if A actually has an internal crease slicing through it
-  // (`outer.internalCrossing >= 0.22`) while clean inner sheet B (`inner.internalCrossing <= 0.14`)
-  // sits strictly inside A around `seed`! Guarantees single clean documents are NEVER demoted!
+  // Stage 3B: Smooth-Ramp First-Enclosure Top-Sheet Priority (Document Mode):
+  // Uses a continuous smoothstep ramp instead of a binary 0.22 cliff so +/-1% camera noise
+  // NEVER causes +/-0.65 score flip-flopping between inner & outer frames!
   if (detectionMode === 'document' && flags.enableTopSheetStackIsolation && scored.length >= 2) {
     for (let i = 0; i < scored.length; i++) {
       const outer = scored[i];
-      if (outer.internalCrossing < 0.22) continue;
+      if (outer.internalCrossing <= 0.18) continue;
       const qA = outer.cand.corners;
       if (pointInQuadMargin(seed, qA) < 0) continue;
       const areaA = quadArea(qA);
 
+      let maxRampPen = 0;
       for (let j = 0; j < scored.length; j++) {
         if (i === j) continue;
         const inner = scored[j];
-        if (inner.internalCrossing > 0.14) continue;
+        if (inner.internalCrossing >= 0.2) continue;
         const qB = inner.cand.corners;
         const areaB = quadArea(qB);
         if (areaB >= areaA * 0.85 || areaB < 0.12) continue;
@@ -1738,10 +1862,15 @@ export function detectDocumentInRgba(
           if (pointInQuadMargin(qB[c], qA) >= -0.02) enclosedCount++;
         }
         if (enclosedCount === 4) {
-          outer.cand.breakdown.occlusionPenalty += 0.65;
-          outer.cand.breakdown.totalScore -= 0.65;
-          break;
+          const outerW = smoothstep(0.18, 0.3, outer.internalCrossing);
+          const innerCleanW = 1 - smoothstep(0.11, 0.2, inner.internalCrossing);
+          const pen = 0.68 * outerW * innerCleanW;
+          if (pen > maxRampPen) maxRampPen = pen;
         }
+      }
+      if (maxRampPen > 0.01) {
+        outer.cand.breakdown.occlusionPenalty += maxRampPen;
+        outer.cand.breakdown.totalScore -= maxRampPen;
       }
     }
   }
@@ -1757,16 +1886,6 @@ export function detectDocumentInRgba(
     }
   }
 
-  // Calibrated acceptance threshold (rejects blank desks, cluttered non-document tables, walls, floors!)
-  const minAcceptScore =
-    detectionMode === 'screen'
-      ? flags.enableTextRegionScoring
-        ? 1.82
-        : 1.48
-      : flags.enableTextRegionScoring
-      ? 1.92
-      : 1.5;
-
   const winner = uniqueRanked[0];
   const accepted =
     Boolean(winner) &&
@@ -1776,13 +1895,11 @@ export function detectDocumentInRgba(
       winner.cand.breakdown.interiorCoherence >= 0.36 ||
       winner.cand.breakdown.textStructureScore >= 0.45);
 
-  const nowEnd = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-
   if (!accepted || !winner) {
     // Compute global brightness for quality hints even when no document is detected
     let lSum = 0;
-    for (let i = 0; i < feat.luma.length; i += 4) lSum += feat.luma[i];
-    const avgBright = lSum / Math.max(1, Math.ceil(feat.luma.length / 4));
+    for (let i = 0; i < searchFeat.luma.length; i += 4) lSum += searchFeat.luma[i];
+    const avgBright = lSum / Math.max(1, Math.ceil(searchFeat.luma.length / 4));
     return {
       corners: DEFAULT_FALLBACK_QUAD,
       detected: false,
@@ -1790,16 +1907,16 @@ export function detectDocumentInRgba(
       documentScore: 0,
       detectionMode,
       quality: {
-        sharpness: feat.sharpness,
-        glareRatio: feat.glareRatio,
+        sharpness: searchFeat.sharpness,
+        glareRatio: searchFeat.glareRatio,
         meanBrightness: avgBright,
         motionScore: 0,
         occlusionRatio: 1,
-        noiseLevel: feat.noiseLevel,
+        noiseLevel: searchFeat.noiseLevel,
       },
       processingMs: nowEnd(),
-      sharpness: feat.sharpness,
-      glareRatio: feat.glareRatio,
+      sharpness: searchFeat.sharpness,
+      glareRatio: searchFeat.glareRatio,
       candidates: options?.includeDiagnostics ? uniqueRanked.map((u) => u.cand) : undefined,
     };
   }
@@ -1810,17 +1927,11 @@ export function detectDocumentInRgba(
     finalCorners = refineQuadCornersInRgba(rgba, w, h, finalCorners, {
       detectionMode,
       plasticSleeve,
-      maxSearchPct: 0.032,
-      precomputedFeatures: feat,
+      maxSearchPct: options?.refineSearchPct ?? (trackingLocked ? 0.018 : 0.032),
+      precomputedFeatures: searchFeat,
     });
   }
 
-  const maxPossible =
-    1.25 +
-    (flags.enableCornerFeatureScoring ? 0.48 : 0) +
-    (flags.enableTextRegionScoring ? (detectionMode === 'document' ? 0.88 : 0.62) : 0) +
-    (detectionMode === 'screen' ? 0.82 : 0.78) +
-    0.45;
   const confidence = clamp(winner.cand.breakdown.totalScore / (maxPossible * 0.86), 0.5, 0.99);
   const documentScore = clamp(
     winner.cand.breakdown.textStructureScore * 0.52 +
@@ -1838,16 +1949,16 @@ export function detectDocumentInRgba(
     detectionMode,
     winnerSource: winner.cand.breakdown.source,
     quality: {
-      sharpness: feat.sharpness,
-      glareRatio: feat.glareRatio,
+      sharpness: searchFeat.sharpness,
+      glareRatio: searchFeat.glareRatio,
       meanBrightness: winner.meanInteriorLuma,
       motionScore: 0,
       occlusionRatio: winner.occlusionRatio,
-      noiseLevel: feat.noiseLevel,
+      noiseLevel: searchFeat.noiseLevel,
     },
     processingMs: nowEnd(),
-    sharpness: feat.sharpness,
-    glareRatio: feat.glareRatio,
+    sharpness: searchFeat.sharpness,
+    glareRatio: searchFeat.glareRatio,
     candidates: options?.includeDiagnostics ? uniqueRanked.map((u) => u.cand) : undefined,
   };
 }

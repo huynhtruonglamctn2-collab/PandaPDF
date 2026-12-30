@@ -100,7 +100,9 @@ export function computeFrameMotionMad(
 export class TemporalCornerTracker {
   private cfg: TemporalTrackerConfig;
   private smoothedCorners: Quad | null = null;
+  private rawMedianWindow: Quad[] = [];
   private pendingJumpCorners: Quad | null = null;
+  private pendingJumpCount = 0;
   private cornerHistory: Quad[] = [];
   private prevMotionThumb: Uint8Array | null = null;
   private smoothedMotionMad = 0;
@@ -119,7 +121,9 @@ export class TemporalCornerTracker {
 
   public reset(): void {
     this.smoothedCorners = null;
+    this.rawMedianWindow = [];
     this.pendingJumpCorners = null;
+    this.pendingJumpCount = 0;
     this.cornerHistory = [];
     this.prevMotionThumb = null;
     this.smoothedMotionMad = 0;
@@ -132,9 +136,46 @@ export class TemporalCornerTracker {
     return this.smoothedCorners;
   }
 
+  /** True when locked solidly enough to run fast local Lock & Track frames instead of global search */
+  public isFirmlyLocked(): boolean {
+    return (
+      this.smoothedCorners !== null &&
+      this.lockFrames >= 4 &&
+      this.missedFrames === 0 &&
+      this.smoothedMotionMad < 8.5
+    );
+  }
+
   public markCaptured(nowMs = Date.now()): void {
     this.lastCaptureMs = nowMs;
     this.steadyStartMs = null;
+  }
+
+  private computeMedianQuad(window: Quad[]): Quad {
+    const n = window.length;
+    if (n === 1) return window[0].map((p) => ({ x: p.x, y: p.y })) as Quad;
+    const mid = n >> 1;
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    const out: Quad = [
+      { x: 0, y: 0 },
+      { x: 0, y: 0 },
+      { x: 0, y: 0 },
+      { x: 0, y: 0 },
+    ];
+    for (let c = 0; c < 4; c++) {
+      for (let i = 0; i < n; i++) {
+        xs[i] = window[i][c].x;
+        ys[i] = window[i][c].y;
+      }
+      xs.sort();
+      ys.sort();
+      out[c] = {
+        x: n % 2 === 1 ? xs[mid] : (xs[mid - 1] + xs[mid]) * 0.5,
+        y: n % 2 === 1 ? ys[mid] : (ys[mid - 1] + ys[mid]) * 0.5,
+      };
+    }
+    return out;
   }
 
   /**
@@ -177,11 +218,13 @@ export class TemporalCornerTracker {
     if (!det.detected) {
       this.missedFrames++;
       this.pendingJumpCorners = null;
+      this.pendingJumpCount = 0;
       this.steadyStartMs = null;
-      const releaseLimit = this.lockFrames >= 5 ? 5 : 3;
+      const releaseLimit = this.lockFrames >= 5 ? 6 : 3;
       if (this.missedFrames >= releaseLimit) {
         this.lockFrames = 0;
         this.smoothedCorners = null;
+        this.rawMedianWindow = [];
         this.cornerHistory = [];
       }
       const tooDark = det.quality.meanBrightness > 0 && det.quality.meanBrightness < this.cfg.minBrightness;
@@ -196,70 +239,107 @@ export class TemporalCornerTracker {
           : 'Đưa tài liệu nằm gọn trong khung hình',
         smoothedCorners: this.smoothedCorners,
         locked: this.smoothedCorners !== null,
+        firmlyLocked: false,
         cornerStability: 0,
         motionScore: this.smoothedMotionMad,
       };
     }
 
-    // Case 2: Valid detection -> stabilize 4 corners temporally
+    // Case 2: Valid detection -> stabilize 4 corners temporally (Median-of-5 + Jump Hysteresis + One-Euro)
     this.missedFrames = 0;
     const prev = this.smoothedCorners;
     let nextCorners: Quad;
 
     if (!this.cfg.enableTemporalTracking || !prev) {
       nextCorners = det.corners.map((p) => ({ x: p.x, y: p.y })) as Quad;
+      this.rawMedianWindow = [nextCorners];
       this.lockFrames = 1;
       this.pendingJumpCorners = null;
+      this.pendingJumpCount = 0;
     } else {
-      const dists = det.corners.map((pt, i) => Math.hypot(pt.x - prev[i].x, pt.y - prev[i].y));
-      const meanMove = (dists[0] + dists[1] + dists[2] + dists[3]) * 0.25;
-      const maxJump = Math.max(...dists);
+      const rawDists = det.corners.map((pt, i) => Math.hypot(pt.x - prev[i].x, pt.y - prev[i].y));
+      const meanMove = (rawDists[0] + rawDists[1] + rawDists[2] + rawDists[3]) * 0.25;
+      const maxJump = Math.max(...rawDists);
       const isFirmlyLocked = this.lockFrames >= 3;
+      const isPanning = this.smoothedMotionMad > 7.5;
 
-      // 2-frame outlier jump rejection: ignore transient 1-frame snap to stray background lines
-      const isAbruptJump = isFirmlyLocked && (maxJump > 0.11 || meanMove > 0.075);
+      // Multi-frame outlier jump rejection: eliminates A <-> B oscillation when steady!
+      // When holding steady, require 4 consecutive agreeing frames to switch to a different rectangle;
+      // when intentionally panning the camera, switch smoothly after 2 agreeing frames.
+      const jumpThresholdMax = isFirmlyLocked && !isPanning ? 0.055 : 0.095;
+      const jumpThresholdMean = isFirmlyLocked && !isPanning ? 0.04 : 0.07;
+      const isAbruptJump = isFirmlyLocked && (maxJump > jumpThresholdMax || meanMove > jumpThresholdMean);
+
       if (isAbruptJump) {
         const agreesPending =
           this.pendingJumpCorners !== null &&
-          quadCornerError(det.corners, this.pendingJumpCorners).mean < 0.065;
-        if (!agreesPending) {
-          this.pendingJumpCorners = det.corners;
+          quadCornerError(det.corners, this.pendingJumpCorners).mean < 0.048;
+        if (agreesPending) {
+          this.pendingJumpCount++;
+          // Running average of pending jump target
+          this.pendingJumpCorners = det.corners.map((pt, i) => ({
+            x: this.pendingJumpCorners![i].x * 0.5 + pt.x * 0.5,
+            y: this.pendingJumpCorners![i].y * 0.5 + pt.y * 0.5,
+          })) as Quad;
+        } else {
+          this.pendingJumpCorners = det.corners.map((p) => ({ x: p.x, y: p.y })) as Quad;
+          this.pendingJumpCount = 1;
+        }
+
+        const requiredConfirmFrames = isPanning ? 2 : 4;
+        if (this.pendingJumpCount < requiredConfirmFrames) {
           nextCorners = prev;
         } else {
-          // Confirmed deliberate move to new document/angle -> smoothly converge
+          // Confirmed deliberate switch to new document/angle -> smoothly converge
+          const target = this.pendingJumpCorners;
           this.pendingJumpCorners = null;
+          this.pendingJumpCount = 0;
           this.lockFrames = 1;
           this.cornerHistory = [];
-          nextCorners = det.corners.map((pt, i) => ({
-            x: prev[i].x + (pt.x - prev[i].x) * 0.62,
-            y: prev[i].y + (pt.y - prev[i].y) * 0.62,
+          nextCorners = target.map((pt, i) => ({
+            x: prev[i].x + (pt.x - prev[i].x) * 0.58,
+            y: prev[i].y + (pt.y - prev[i].y) * 0.58,
           })) as Quad;
+          this.rawMedianWindow = [nextCorners];
         }
       } else {
         this.pendingJumpCorners = null;
+        this.pendingJumpCount = 0;
         this.lockFrames = Math.min(120, this.lockFrames + 1);
+
+        // Median-of-5 pre-filter wipes out 1-2 frame autofocus/text spikes completely before smoothing
+        this.rawMedianWindow.push(det.corners.map((p) => ({ x: p.x, y: p.y })) as Quad);
+        if (this.rawMedianWindow.length > 5) {
+          this.rawMedianWindow.shift();
+        }
+        const filteredTarget =
+          isFirmlyLocked && !isPanning && this.rawMedianWindow.length >= 3
+            ? this.computeMedianQuad(this.rawMedianWindow)
+            : det.corners;
+
+        const dists = filteredTarget.map((pt, i) => Math.hypot(pt.x - prev[i].x, pt.y - prev[i].y));
         const calmCount = dists.filter((d) => d < 0.015).length;
 
-        // Adaptive One-Euro-style velocity deadband per corner
-        nextCorners = det.corners.map((pt, i) => {
+        // Tighter One-Euro velocity deadband per corner -> rock-solid wireframe when steady!
+        nextCorners = filteredTarget.map((pt, i) => {
           const d = dists[i];
           let alpha: number;
-          if (isFirmlyLocked && calmCount >= 3 && d > 0.065) {
+          if (isFirmlyLocked && calmCount >= 3 && d > 0.04) {
             // Single-corner noise spike while other 3 corners are rock steady -> damp hard
-            alpha = 0.08;
-          } else if (d < 0.004) {
+            alpha = 0.05;
+          } else if (d < 0.0055) {
             // Sub-pixel tremor deadband -> virtually frozen
-            alpha = 0.025;
-          } else if (d < 0.01) {
-            // 1px quantization shimmer zone -> calm lock
-            alpha = isFirmlyLocked ? 0.1 : 0.22;
-          } else if (d < 0.026) {
+            alpha = isFirmlyLocked ? 0.015 : 0.04;
+          } else if (d < 0.014) {
+            // 1-2px quantization shimmer zone -> calm lock
+            alpha = isFirmlyLocked ? 0.065 : 0.18;
+          } else if (d < 0.028) {
             // Gentle hand drift -> smooth tracking
-            alpha = isFirmlyLocked ? 0.26 : 0.42;
-          } else if (d < 0.06) {
-            alpha = 0.5;
+            alpha = isFirmlyLocked ? 0.18 : 0.36;
+          } else if (d < 0.055) {
+            alpha = isPanning ? 0.48 : 0.32;
           } else {
-            alpha = 0.68;
+            alpha = 0.56;
           }
           return {
             x: prev[i].x + (pt.x - prev[i].x) * alpha,
@@ -338,6 +418,7 @@ export class TemporalCornerTracker {
         hintVi,
         smoothedCorners: nextCorners,
         locked: true,
+        firmlyLocked: this.isFirmlyLocked(),
         cornerStability,
         motionScore: this.smoothedMotionMad,
       };
@@ -362,6 +443,7 @@ export class TemporalCornerTracker {
       hintVi: shouldCapture ? 'Đang chụp...' : `Giữ yên để tự chụp (${progress}%)`,
       smoothedCorners: nextCorners,
       locked: true,
+      firmlyLocked: this.isFirmlyLocked(),
       cornerStability,
       motionScore: this.smoothedMotionMad,
     };

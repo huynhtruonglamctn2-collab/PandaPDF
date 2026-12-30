@@ -14,6 +14,8 @@ import {
   TemporalCornerTracker,
   applyEdgePreservingDenoise,
   applyProCvFilterRgba,
+  applyTextSafeStainCleanup,
+  applyTextStrokeSuperResSharpen,
   detectDocumentInRgba,
   refineQuadCornersInRgba,
   warpPerspectiveRgba,
@@ -257,6 +259,9 @@ export function detectDocumentCornersWithFrame(
     maxSide?: number;
     seedPoint?: CornerPoint;
     prevCorners?: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
+    trackingLocked?: boolean;
+    trackOnly?: boolean;
+    refineSearchPct?: number;
     plasticSleeve?: boolean;
     detectionMode?: ScanDetectionMode;
     flags?: Partial<ScannerPipelineFlags>;
@@ -346,6 +351,9 @@ export function detectDocumentCornersWithFrame(
     detectionMode,
     seedPoint: options?.seedPoint,
     prevCorners: options?.prevCorners,
+    trackingLocked: options?.trackingLocked,
+    trackOnly: options?.trackOnly,
+    refineSearchPct: options?.refineSearchPct,
     plasticSleeve: options?.plasticSleeve,
     flags: options?.flags,
   });
@@ -547,10 +555,10 @@ function smoothGrid3x3(src: Float32Array, gw: number, gh: number): Float32Array 
       let wSum = 0;
       for (let dy = -1; dy <= 1; dy++) {
         const ny = Math.max(0, Math.min(gh - 1, y + dy));
-        const wy = dy === 0 ? 2 : 1;
+        const wy = dy === 0 ? 3 : 1;
         for (let dx = -1; dx <= 1; dx++) {
           const nx = Math.max(0, Math.min(gw - 1, x + dx));
-          const wt = wy * (dx === 0 ? 2 : 1);
+          const wt = wy * (dx === 0 ? 3 : 1);
           sum += src[ny * gw + nx] * wt;
           wSum += wt;
         }
@@ -566,9 +574,9 @@ function estimateIlluminationField(
   w: number,
   h: number
 ): IlluminationField {
-  // Finer macro grid tracks sharper phone/hand shadows & plastic glare hotspots tightly without text halos
-  const gw = Math.max(16, Math.min(32, Math.round(w / 68)));
-  const gh = Math.max(16, Math.min(40, Math.round(h / 68)));
+  // Dense adaptive illumination grid tracks sharp phone/hand shadow borders accurately without creating text halos
+  const gw = Math.max(18, Math.min(48, Math.round(w / 42)));
+  const gh = Math.max(18, Math.min(60, Math.round(h / 42)));
   const cellW = w / gw;
   const cellH = h / gh;
 
@@ -604,8 +612,8 @@ function estimateIlluminationField(
       histB.fill(0);
       histL.fill(0);
 
-      const stepX = Math.max(1, Math.floor((x1 - x0) / 18));
-      const stepY = Math.max(1, Math.floor((y1 - y0) / 18));
+      const stepX = Math.max(1, Math.floor((x1 - x0) / 14));
+      const stepY = Math.max(1, Math.floor((y1 - y0) / 14));
       let count = 0;
       for (let y = y0; y < y1; y += stepY) {
         const row = y * w;
@@ -624,23 +632,24 @@ function estimateIlluminationField(
 
       const idx = gy * gw + gx;
       if (count > 0) {
-        // 90th percentile isolates true paper background even across dense text paragraphs
-        bgR[idx] = Math.max(45, pickPercentile(histR, count, 0.9));
-        bgG[idx] = Math.max(45, pickPercentile(histG, count, 0.9));
-        bgB[idx] = Math.max(45, pickPercentile(histB, count, 0.9));
-        bgLuma[idx] = Math.max(45, pickPercentile(histL, count, 0.9));
+        // 88th percentile isolates paper illumination cleanly even across dense tables & sharp shadow boundaries
+        bgR[idx] = Math.max(26, pickPercentile(histR, count, 0.88));
+        bgG[idx] = Math.max(26, pickPercentile(histG, count, 0.88));
+        bgB[idx] = Math.max(26, pickPercentile(histB, count, 0.88));
+        bgLuma[idx] = Math.max(26, pickPercentile(histL, count, 0.88));
         minLuma[idx] = pickPercentile(histL, count, 0.05);
       } else {
-        bgR[idx] = bgG[idx] = bgB[idx] = bgLuma[idx] = 246;
-        minLuma[idx] = 246;
+        bgR[idx] = bgG[idx] = bgB[idx] = bgLuma[idx] = 248;
+        minLuma[idx] = 248;
       }
     }
   }
 
-  // Clamp dark photo blocks gently while allowing strong hand/phone shadows (down to 44% luma) to whiten fully
+  // Deep shadow floor (down to 20% of global paper brightness) so heavy palm/phone shadows at bottom edges
+  // whiten completely instead of getting clamped into cloudy gray stains!
   const sortedL = Array.from(bgLuma).sort((a, b) => a - b);
   const globalLuma = sortedL[Math.floor(sortedL.length * 0.78)] || 215;
-  const minPaperFloor = Math.max(52, globalLuma * 0.44);
+  const minPaperFloor = Math.max(26, globalLuma * 0.2);
   for (let i = 0; i < bgLuma.length; i++) {
     if (bgLuma[i] < minPaperFloor) {
       const lift = minPaperFloor / Math.max(1, bgLuma[i]);
@@ -651,7 +660,7 @@ function estimateIlluminationField(
     }
   }
 
-  // Single 3x3 Gaussian pass keeps shadow boundaries tight while remaining completely smooth & halo-free
+  // Single center-weighted 3x3 Gaussian pass removes cell seams while preserving crisp shadow transitions
   bgR = smoothGrid3x3(bgR, gw, gh);
   bgG = smoothGrid3x3(bgG, gw, gh);
   bgB = smoothGrid3x3(bgB, gw, gh);
@@ -850,7 +859,7 @@ function applyDocumentFilter(
     const paperTargetR = filter === 'warm-book' ? 248 : filter === 'magic' || isAntiGlare ? 255 : 254;
     const paperTargetG = filter === 'warm-book' ? 243 : filter === 'magic' || isAntiGlare ? 255 : 254;
     const paperTargetB = filter === 'warm-book' ? 231 : filter === 'magic' || isAntiGlare ? 255 : 254;
-    const gainCap = (isAntiGlare ? 3.55 : 3.25) + coloredPaperFactor * 0.65;
+    const gainCap = (isAntiGlare ? 4.6 : 4.4) + coloredPaperFactor * 0.65;
 
     const whiteKneeStart =
       filter === 'magic'
@@ -925,9 +934,9 @@ function applyDocumentFilter(
         const targetB = locL * (1 - wbStrength) + locB * wbStrength;
 
         // Equalize local paper background to crisp bright white (~252-254)
-        const gainR = Math.min(gainCap, paperNormCeiling / Math.max(42, targetR));
-        const gainG = Math.min(gainCap, paperNormCeiling / Math.max(42, targetG));
-        const gainB = Math.min(gainCap, paperNormCeiling / Math.max(42, targetB));
+        const gainR = Math.min(gainCap, paperNormCeiling / Math.max(26, targetR));
+        const gainG = Math.min(gainCap, paperNormCeiling / Math.max(26, targetG));
+        const gainB = Math.min(gainCap, paperNormCeiling / Math.max(26, targetB));
 
         let r = origR * (1 - levelStrength + levelStrength * gainR);
         let g = origG * (1 - levelStrength + levelStrength * gainG);
@@ -1068,6 +1077,16 @@ function applyDocumentFilter(
         data[p + 2] = clampByte(b);
       }
     }
+    // Sweep away any residual cloudy palm/phone shadow patches on blank paper while protecting thin text & signatures
+    if (filter !== 'warm-book' && filter !== 'vivid-doc') {
+      applyTextSafeStainCleanup(
+        data,
+        w,
+        h,
+        filter === 'magic' || isAntiGlare ? 0.94 : 0.86,
+        paperTargetR
+      );
+    }
     return imageData;
   }
 
@@ -1099,9 +1118,9 @@ function applyDocumentFilter(
         const locB = sampleFieldBilinear(field.bgB, field.gw, field.gh, nx, ny);
 
         // Full local per-channel paper white-balance (handles heavy shadows & colored paper!)
-        const gainR = Math.min(3.25, 254 / Math.max(42, locR));
-        const gainG = Math.min(3.25, 254 / Math.max(42, locG));
-        const gainB = Math.min(3.25, 254 / Math.max(42, locB));
+        const gainR = Math.min(4.4, 254 / Math.max(26, locR));
+        const gainG = Math.min(4.4, 254 / Math.max(26, locG));
+        const gainB = Math.min(4.4, 254 / Math.max(26, locB));
 
         const nr = clampByte(origR * gainR);
         const ng = clampByte(origG * gainG);
@@ -1185,6 +1204,7 @@ function applyDocumentFilter(
         data[p + 2] = clampByte(outB);
       }
     }
+    applyTextSafeStainCleanup(data, w, h, 0.92, paperWhite);
     return imageData;
   }
 
@@ -1209,9 +1229,9 @@ function applyDocumentFilter(
         const locR = sampleFieldBilinear(field.bgR, field.gw, field.gh, nx, ny);
         const locG = sampleFieldBilinear(field.bgG, field.gw, field.gh, nx, ny);
         const locB = sampleFieldBilinear(field.bgB, field.gw, field.gh, nx, ny);
-        const normR = Math.min(255, (data[p] / Math.max(42, locR)) * 254);
-        const normG = Math.min(255, (data[p + 1] / Math.max(42, locG)) * 254);
-        const normB = Math.min(255, (data[p + 2] / Math.max(42, locB)) * 254);
+        const normR = Math.min(255, (data[p] / Math.max(26, locR)) * 254);
+        const normG = Math.min(255, (data[p + 1] / Math.max(26, locG)) * 254);
+        const normB = Math.min(255, (data[p + 2] / Math.max(26, locB)) * 254);
         const norm = 0.299 * normR + 0.587 * normG + 0.114 * normB;
 
         const t = smoothstep(adjustedCut - rampHalf, adjustedCut + rampHalf, norm);
@@ -1219,6 +1239,7 @@ function applyDocumentFilter(
         data[p] = data[p + 1] = data[p + 2] = out;
       }
     }
+    applyTextSafeStainCleanup(data, w, h, 0.94, paperCeiling);
     return imageData;
   }
 
@@ -1308,92 +1329,13 @@ export async function generateFilterThumbnails(options: {
 }
 
 /**
- * Dual-Scale Luminance-Only Edge-Aware Unsharp Mask + Local Stroke Clarity:
- * Combines a fine 3x3 detail pass (sharpens Vietnamese diacritics & thin serif strokes)
- * with a medium 5x5 local clarity pass (snaps slightly soft mobile-camera focus into crisp print)
- * strictly on Luminance (Y) so stamps, signatures, and clean white paper stay halo- and speckle-free.
+ * Text-Aware 300-DPI Stroke Reconstruction & Multi-Scale Deconvolution Sharpening:
+ * Detects active text/table/signature regions via local contrast span, steepens soft mobile-camera
+ * stroke edges into razor-crisp laser print while keeping clean white paper 100% halo- and noise-free.
  */
 export function applyAdaptiveSharpen(imageData: ImageData, amount: number): ImageData {
   if (amount <= 0.02) return imageData;
-  const { width: w, height: h, data } = imageData;
-  if (w < 8 || h < 8) return imageData;
-
-  const n = w * h;
-  const luma = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const p = i * 4;
-    luma[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-  }
-
-  // Fast separable 5-tap Gaussian blur [1, 4, 6, 4, 1]/16 for medium-scale stroke clarity
-  const tmpH = new Float32Array(n);
-  const blur5 = new Float32Array(n);
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    tmpH[row] = luma[row];
-    tmpH[row + 1] = luma[row + 1];
-    tmpH[row + w - 2] = luma[row + w - 2];
-    tmpH[row + w - 1] = luma[row + w - 1];
-    for (let x = 2; x < w - 2; x++) {
-      const i = row + x;
-      tmpH[i] =
-        (luma[i - 2] + luma[i - 1] * 4 + luma[i] * 6 + luma[i + 1] * 4 + luma[i + 2]) * 0.0625;
-    }
-  }
-  for (let y = 2; y < h - 2; y++) {
-    const row = y * w;
-    for (let x = 2; x < w - 2; x++) {
-      const i = row + x;
-      blur5[i] =
-        (tmpH[i - 2 * w] +
-          tmpH[i - w] * 4 +
-          tmpH[i] * 6 +
-          tmpH[i + w] * 4 +
-          tmpH[i + 2 * w]) *
-        0.0625;
-    }
-  }
-
-  // Crisp text-aware noise gate (4.0) keeps pure white paper noise-free while sharpening fine strokes
-  const threshold = 4.0;
-
-  for (let y = 2; y < h - 2; y++) {
-    const row = y * w;
-    for (let x = 2; x < w - 2; x++) {
-      const i = row + x;
-      const c = luma[i];
-      if (c >= 247) continue;
-
-      const blur3 =
-        (luma[i - w - 1] +
-          luma[i - w] * 2 +
-          luma[i - w + 1] +
-          luma[i - 1] * 2 +
-          c * 4 +
-          luma[i + 1] * 2 +
-          luma[i + w - 1] +
-          luma[i + w] * 2 +
-          luma[i + w + 1]) *
-        0.0625;
-
-      const diffFine = c - blur3;
-      const diffMed = c - blur5[i];
-      const diff = diffFine * 0.72 + diffMed * 0.34;
-      const absDiff = Math.abs(diff);
-      if (absDiff < threshold) continue;
-
-      // Strong asymmetric ink-edge deepening: darkens character strokes crisply (1.42x) while suppressing
-      // bright ringing halos (0.45x) so small Vietnamese text reads like laser print
-      const asym = diff < 0 ? 1.42 : 0.45;
-      const gain = amount * asym * smoothstep(threshold, threshold + 14, absDiff);
-      const delta = Math.max(-58, Math.min(28, diff * gain));
-
-      const p = i * 4;
-      data[p] = clampByte(data[p] + delta);
-      data[p + 1] = clampByte(data[p + 1] + delta);
-      data[p + 2] = clampByte(data[p + 2] + delta);
-    }
-  }
+  applyTextStrokeSuperResSharpen(imageData.data, imageData.width, imageData.height, amount);
   return imageData;
 }
 
@@ -1649,7 +1591,12 @@ function trimAndCleanPostWarpBorders(sourceCanvas: HTMLCanvasElement): HTMLCanva
     const l = 0.299 * r + 0.587 * g + 0.114 * b;
     const darker = paperL - l;
     const cDist = (Math.abs(r - paperR) + Math.abs(g - paperG) + Math.abs(b - paperB)) / 3;
-    return darker > 30 || cDist > 34;
+    const pixChroma = Math.max(r, g, b) - Math.min(r, g, b);
+    const paperChroma = Math.max(paperR, paperG, paperB) - Math.min(paperR, paperG, paperB);
+    const chromaShift = Math.abs(pixChroma - paperChroma) + Math.abs(r - b - (paperR - paperB)) * 0.6;
+    // Strict foreign-desk guard: ignore soft neutral gray shadows on paper (let illumination leveling
+    // & stain cleanup whiten them smoothly instead of creating jagged white cut-out patches at page rims!)
+    return darker > 68 || (cDist > 38 && chromaShift > 24);
   };
 
   const trySeed = (x: number, y: number) => {
@@ -1691,8 +1638,8 @@ function trimAndCleanPostWarpBorders(sourceCanvas: HTMLCanvasElement): HTMLCanva
     tryNext(cx, cy + 1);
   }
 
-  // Only replace if edge-bleed region is a realistic thin rim (< 3.5% of page area)
-  if (qTail > 0 && qTail < cw * ch * 0.035) {
+  // Only replace if edge-bleed region is a realistic thin rim (< 2.4% of page area)
+  if (qTail > 0 && qTail < cw * ch * 0.024) {
     const fillR = clampByte(Math.min(255, paperR + 8));
     const fillG = clampByte(Math.min(255, paperG + 8));
     const fillB = clampByte(Math.min(255, paperB + 8));
@@ -1735,7 +1682,7 @@ export async function processScanPage(options: {
   inkLayer?: InkLayerOptions;
   brightness: number;
   contrast: number;
-  sharpness?: number; // 0..100 (default 60 — razor-crisp document text)
+  sharpness?: number; // 0..100 (default 68 — razor-crisp 300-DPI document text)
   rotation: number;
   skewAngle?: number; // fine deskew in degrees (-8..+8)
   eraseStrokes?: ScanEraseStroke[];
@@ -1752,7 +1699,7 @@ export async function processScanPage(options: {
     inkLayer,
     brightness,
     contrast,
-    sharpness = 60,
+    sharpness = 68,
     rotation,
     skewAngle = 0,
     eraseStrokes,
@@ -1760,14 +1707,19 @@ export async function processScanPage(options: {
     aspectPreset = 'auto',
     detectionMode = 'document',
     autoDenoise = false,
-    maxDimension = 2800,
+    maxDimension = 3200,
   } = options;
 
   const img = await loadImageFromUrl(originalDataUrl);
 
   const fullFrame = isFullFrameCorners(corners);
-  const srcMax = fullFrame ? maxDimension : Math.min(4096, Math.max(maxDimension * 1.5, 3600));
-  const srcScale = Math.min(1, srcMax / Math.max(img.width, img.height));
+  const srcMax = fullFrame ? maxDimension : Math.min(4096, Math.max(maxDimension * 1.4, 3800));
+  const rawMaxSide = Math.max(img.width, img.height, 1);
+  // For full-frame low-res camera frames, gently super-sample up toward ~2400px before text sharpening
+  let srcScale = Math.min(1, srcMax / rawMaxSide);
+  if (fullFrame && maxDimension >= 1800 && rawMaxSide < 2400) {
+    srcScale = Math.min(1.8, Math.min(maxDimension, 2400) / rawMaxSide);
+  }
   const srcW = Math.max(1, Math.round(img.width * srcScale));
   const srcH = Math.max(1, Math.round(img.height * srcScale));
 
@@ -1810,17 +1762,17 @@ export async function processScanPage(options: {
     }
   }
 
-  // Apply optional edge-preserving denoise + document/screen filter + dual-scale luminance text sharpening
+  // Apply optional edge-preserving denoise + document/screen filter + 300-DPI text-aware stroke reconstruction
   const sharpenFactor =
     maxDimension <= 300
       ? 0
       : filter === 'original'
-      ? Math.max(0, (sharpness - 20) / 80) * 0.92
+      ? Math.max(0, (sharpness - 20) / 80) * 0.96
       : filter === 'denoise'
-      ? (sharpness / 100) * 0.55
+      ? (sharpness / 100) * 0.65
       : filter === 'anti-glare'
-      ? (sharpness / 100) * 1.72
-      : (sharpness / 100) * 1.48;
+      ? (sharpness / 100) * 1.85
+      : (sharpness / 100) * 1.62;
 
   if (
     autoDenoise ||
