@@ -1,4 +1,10 @@
-import { CornerPoint, FilterPreset, InkLayerOptions, ScanEraseStroke } from '../types';
+import {
+  CornerPoint,
+  FilterPreset,
+  InkLayerOptions,
+  ScanAspectPreset,
+  ScanEraseStroke,
+} from '../types';
 
 export const DEFAULT_INK_LAYER: InkLayerOptions = {
   keepBlue: true,
@@ -1905,10 +1911,12 @@ export function detectDocumentCornersFromSource(
 
     let bestDelta = 0;
     let bestEdgeVal = -1e9;
-    const SAMPLES = 19;
-    for (let dStep = -6; dStep <= 6; dStep++) {
+    let bestSideDarkDrop = 0;
+    const SAMPLES = 21;
+    for (let dStep = -8; dStep <= 5; dStep++) {
       const delta = dStep * 0.5;
       let acc = 0;
+      let dropAcc = 0;
       let cnt = 0;
       for (let k = 0; k < SAMPLES; k++) {
         const t = 0.08 + (0.84 * k) / (SAMPLES - 1);
@@ -1923,21 +1931,36 @@ export function detectDocumentCornersFromSource(
         const inL = sampleBilinearF(smL, px - nx * 2.2, py - ny * 2.2);
         const outL = sampleBilinearF(smL, px + nx * 2.2, py + ny * 2.2);
         const valley = Math.max(0, Math.min(inL, outL) - midL);
-        const stepL = Math.max(0, inL - outL) * 0.45;
-        const local = Math.max(0, gNorm - gTang * 0.42) + valley * 1.15 + stepL;
-        acc += Math.min(28, local);
+        const stepL = Math.max(0, inL - outL);
+
+        // Inward Paper-Edge Lock: when paper is brighter than desk/shadow,
+        // penalize standing outside on the dark shadow/desk lip (midL << inL) so the cut line
+        // stays cleanly inside the white paper edge rather than hugging the outer shadow border!
+        const darkLipPenalty = stepL > 10 ? Math.max(0, inL - midL - 4) * 0.62 : 0;
+        const local =
+          Math.max(0, gNorm - gTang * 0.42) +
+          valley * 1.1 +
+          stepL * 0.45 -
+          darkLipPenalty;
+        acc += Math.max(-12, Math.min(28, local));
+        dropAcc += stepL;
         cnt++;
       }
       if (cnt >= 8) {
-        // Gentle anchor prior so we only nudge when a clearly crisper physical edge is nearby
-        const val = acc / cnt - Math.abs(delta) * 0.55;
+        // Gentle anchor prior slightly favoring inward precision (delta <= 0) over outward spillover
+        const anchorPenalty = delta > 0 ? delta * 0.72 : -delta * 0.42;
+        const val = acc / cnt - anchorPenalty;
         if (val > bestEdgeVal) {
           bestEdgeVal = val;
           bestDelta = delta;
+          bestSideDarkDrop = dropAcc / cnt;
         }
       }
     }
-    sideLines.push({ nx, ny, c: baseC + bestDelta });
+    // Subtle inward micro-inset (-0.45px in detection space) on high-contrast dark-desk borders
+    // to eliminate sub-pixel bilinear dark-bleed halos along the outer rim.
+    const inwardSafety = bestSideDarkDrop >= 16 ? -0.45 : 0;
+    sideLines.push({ nx, ny, c: baseC + bestDelta + inwardSafety });
   }
 
   const intersectSide = (
@@ -1969,7 +1992,7 @@ export function detectDocumentCornersFromSource(
       Math.hypot(pBL.x - bestQuad[3].x, pBL.y - bestQuad[3].y)
     );
     if (
-      maxShift <= 0.03 &&
+      maxShift <= 0.035 &&
       isConvexQuad(polished) &&
       hasValidQuadAngles(polished) &&
       quadArea(polished) >= 0.1
@@ -1989,14 +2012,321 @@ export function detectDocumentCornersFromSource(
 
 export async function detectDocumentCornersFromDataUrl(
   dataUrl: string,
-  options?: { plasticSleeve?: boolean }
+  options?: { plasticSleeve?: boolean; prevCorners?: [CornerPoint, CornerPoint, CornerPoint, CornerPoint] }
 ): Promise<CornerDetectionResult> {
   const img = await loadImageFromUrl(dataUrl);
   return detectDocumentCornersFromSource(img, undefined, {
-    maxSide: 360,
+    maxSide: 440,
     plasticSleeve: options?.plasticSleeve,
+    prevCorners: options?.prevCorners,
   });
 }
+
+/**
+ * Post-Shutter High-Res Corner Refinement (640px):
+ * Takes the rough 220px live-viewfinder corners (or manual draft corners) and re-locks all 4 edges
+ * directly onto the actual captured high-res photograph, eliminating shutter hand-shake & 220px rounding drift!
+ */
+export async function refineDocumentCornersHighRes(
+  dataUrl: string,
+  initialCorners: [CornerPoint, CornerPoint, CornerPoint, CornerPoint],
+  options?: { plasticSleeve?: boolean; maxSearchPct?: number }
+): Promise<[CornerPoint, CornerPoint, CornerPoint, CornerPoint]> {
+  try {
+    const img = await loadImageFromUrl(dataUrl);
+    const maxSide = 640;
+    const scale = Math.min(1, maxSide / Math.max(img.width, img.height, 1));
+    const w = Math.max(96, Math.round(img.width * scale));
+    const h = Math.max(96, Math.round(img.height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return initialCorners;
+    ctx.drawImage(img, 0, 0, w, h);
+    const { data } = ctx.getImageData(0, 0, w, h);
+    const n = w * h;
+
+    const luma = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const p = i * 4;
+      luma[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+    }
+
+    // Light 3x3 smooth + Sobel gradient
+    const smL = new Float32Array(n);
+    const gradX = new Float32Array(n);
+    const gradY = new Float32Array(n);
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        smL[i] =
+          (luma[i - w - 1] +
+            luma[i - w] * 2 +
+            luma[i - w + 1] +
+            luma[i - 1] * 2 +
+            luma[i] * 4 +
+            luma[i + 1] * 2 +
+            luma[i + w - 1] +
+            luma[i + w] * 2 +
+            luma[i + w + 1]) *
+          0.0625;
+      }
+    }
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        gradX[i] =
+          (smL[i - w + 1] +
+            smL[i + 1] * 2 +
+            smL[i + w + 1] -
+            (smL[i - w - 1] + smL[i - 1] * 2 + smL[i + w - 1])) *
+          0.25;
+        gradY[i] =
+          (smL[i + w - 1] +
+            smL[i + w] * 2 +
+            smL[i + w + 1] -
+            (smL[i - w - 1] + smL[i - w] * 2 + smL[i - w + 1])) *
+          0.25;
+      }
+    }
+
+    const sampleF = (arr: Float32Array, px: number, py: number): number => {
+      const cx = Math.max(0, Math.min(w - 1.001, px));
+      const cy = Math.max(0, Math.min(h - 1.001, py));
+      const x0 = Math.floor(cx);
+      const y0 = Math.floor(cy);
+      const fx = cx - x0;
+      const fy = cy - y0;
+      const i00 = y0 * w + x0;
+      return (
+        arr[i00] * (1 - fx) * (1 - fy) +
+        arr[i00 + 1] * fx * (1 - fy) +
+        arr[i00 + w] * (1 - fx) * fy +
+        arr[i00 + w + 1] * fx * fy
+      );
+    };
+
+    // Estimate interior paper brightness inside the initial quad
+    const interiorSamples: number[] = [];
+    for (let gy = 1; gy <= 5; gy++) {
+      const v = 0.14 + (gy / 6) * 0.72;
+      for (let gx = 1; gx <= 5; gx++) {
+        const u = 0.14 + (gx / 6) * 0.72;
+        const px =
+          ((1 - u) * (1 - v) * initialCorners[0].x +
+            u * (1 - v) * initialCorners[1].x +
+            u * v * initialCorners[2].x +
+            (1 - u) * v * initialCorners[3].x) *
+          w;
+        const py =
+          ((1 - u) * (1 - v) * initialCorners[0].y +
+            u * (1 - v) * initialCorners[1].y +
+            u * v * initialCorners[2].y +
+            (1 - u) * v * initialCorners[3].y) *
+          h;
+        interiorSamples.push(sampleF(smL, px, py));
+      }
+    }
+    interiorSamples.sort((a, b) => a - b);
+    const paperRefL = interiorSamples[Math.floor(interiorSamples.length * 0.75)] || 200;
+
+    const qCx =
+      (initialCorners[0].x + initialCorners[1].x + initialCorners[2].x + initialCorners[3].x) *
+      0.25 *
+      w;
+    const qCy =
+      (initialCorners[0].y + initialCorners[1].y + initialCorners[2].y + initialCorners[3].y) *
+      0.25 *
+      h;
+
+    const maxSearchPx = Math.max(6, Math.round(Math.min(w, h) * (options?.maxSearchPct ?? 0.042)));
+    const sideLines: Array<{ nx: number; ny: number; c: number }> = [];
+
+    for (let s = 0; s < 4; s++) {
+      const p0 = initialCorners[s];
+      const p1 = initialCorners[(s + 1) % 4];
+      const x0 = p0.x * w;
+      const y0 = p0.y * h;
+      const x1 = p1.x * w;
+      const y1 = p1.y * h;
+      const len = Math.max(1, Math.hypot(x1 - x0, y1 - y0));
+      let nx = -(y1 - y0) / len;
+      let ny = (x1 - x0) / len;
+      // Outward normal
+      if (nx * ((x0 + x1) * 0.5 - qCx) + ny * ((y0 + y1) * 0.5 - qCy) < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const tx = -ny;
+      const ty = nx;
+      const baseC = nx * x0 + ny * y0;
+
+      let bestDelta = 0;
+      let bestScore = -1e9;
+      let bestDarkDrop = 0;
+      const SAMPLES = 27;
+
+      // Search more generously inward (-maxSearchPx) than outward (+maxSearchPx * 0.7)
+      const minD = -maxSearchPx;
+      const maxD = Math.round(maxSearchPx * 0.7);
+      for (let delta = minD; delta <= maxD; delta += 0.75) {
+        let acc = 0;
+        let dropAcc = 0;
+        let cnt = 0;
+        for (let k = 0; k < SAMPLES; k++) {
+          const t = 0.07 + (0.86 * k) / (SAMPLES - 1);
+          const px = x0 + (x1 - x0) * t + nx * delta;
+          const py = y0 + (y1 - y0) * t + ny * delta;
+          if (px < 4 || px >= w - 4 || py < 4 || py >= h - 4) continue;
+          const gx = sampleF(gradX, px, py);
+          const gy = sampleF(gradY, px, py);
+          const gNorm = Math.abs(gx * nx + gy * ny);
+          const gTang = Math.abs(gx * tx + gy * ty);
+          const midL = sampleF(smL, px, py);
+          const inL = sampleF(smL, px - nx * 3.0, py - ny * 3.0);
+          const outL = sampleF(smL, px + nx * 3.0, py + ny * 3.0);
+
+          // Reject glare-blown lines in plastic-sleeve mode
+          if (options?.plasticSleeve && midL > 246 && outL > 236) continue;
+
+          const valley = Math.max(0, Math.min(inL, outL) - midL);
+          const stepL = Math.max(0, inL - outL);
+          const inPaperMatch = Math.max(0, 1 - Math.abs(inL - paperRefL) / 55);
+          const darkLipPenalty = stepL > 10 ? Math.max(0, inL - midL - 4) * 0.65 : 0;
+          const local =
+            (Math.max(0, gNorm - gTang * 0.45) + valley * 1.1 + stepL * 0.42) *
+              (0.45 + 0.55 * inPaperMatch) -
+            darkLipPenalty;
+          acc += Math.max(-12, Math.min(32, local));
+          dropAcc += stepL;
+          cnt++;
+        }
+        if (cnt >= 10) {
+          const prior = delta > 0 ? delta * 0.32 : -delta * 0.16;
+          const score = acc / cnt - prior;
+          if (score > bestScore) {
+            bestScore = score;
+            bestDelta = delta;
+            bestDarkDrop = dropAcc / cnt;
+          }
+        }
+      }
+
+      // Clean inward safety shave on high-contrast dark desk edges (~0.18% inward)
+      const safetyInset = bestDarkDrop >= 16 ? -Math.max(1.0, Math.min(w, h) * 0.0022) : 0;
+      sideLines.push({ nx, ny, c: baseC + bestDelta + safetyInset });
+    }
+
+    const intersect = (
+      a: { nx: number; ny: number; c: number },
+      b: { nx: number; ny: number; c: number }
+    ): CornerPoint | null => {
+      const det = a.nx * b.ny - a.ny * b.nx;
+      if (Math.abs(det) < 1e-4) return null;
+      const ix = (a.c * b.ny - a.ny * b.c) / det;
+      const iy = (a.nx * b.c - a.c * b.nx) / det;
+      if (!Number.isFinite(ix) || !Number.isFinite(iy)) return null;
+      return {
+        x: Math.max(0.002, Math.min(0.998, ix / w)),
+        y: Math.max(0.002, Math.min(0.998, iy / h)),
+      };
+    };
+
+    const pTL = intersect(sideLines[0], sideLines[3]);
+    const pTR = intersect(sideLines[0], sideLines[1]);
+    const pBR = intersect(sideLines[2], sideLines[1]);
+    const pBL = intersect(sideLines[2], sideLines[3]);
+    if (pTL && pTR && pBR && pBL) {
+      const refined: [CornerPoint, CornerPoint, CornerPoint, CornerPoint] = [pTL, pTR, pBR, pBL];
+      const maxShift = Math.max(
+        Math.hypot(pTL.x - initialCorners[0].x, pTL.y - initialCorners[0].y),
+        Math.hypot(pTR.x - initialCorners[1].x, pTR.y - initialCorners[1].y),
+        Math.hypot(pBR.x - initialCorners[2].x, pBR.y - initialCorners[2].y),
+        Math.hypot(pBL.x - initialCorners[3].x, pBL.y - initialCorners[3].y)
+      );
+      if (
+        maxShift <= 0.055 &&
+        isConvexQuad(refined) &&
+        hasValidQuadAngles(refined) &&
+        quadArea(refined) >= 0.08
+      ) {
+        return refined;
+      }
+    }
+    return initialCorners;
+  } catch {
+    return initialCorners;
+  }
+}
+
+/**
+ * Pulls all 4 edges of a crop quad cleanly inward by `insetRatio` (e.g. 0.01 = 1%)
+ * along the quad's own perspective basis — ideal for 1-tap margin tightening!
+ */
+export function shrinkQuadInward(
+  corners: [CornerPoint, CornerPoint, CornerPoint, CornerPoint],
+  insetRatio = 0.012
+): [CornerPoint, CornerPoint, CornerPoint, CornerPoint] {
+  const bilinear = (u: number, v: number): CornerPoint => ({
+    x: Math.max(
+      0.002,
+      Math.min(
+        0.998,
+        (1 - u) * (1 - v) * corners[0].x +
+          u * (1 - v) * corners[1].x +
+          u * v * corners[2].x +
+          (1 - u) * v * corners[3].x
+      )
+    ),
+    y: Math.max(
+      0.002,
+      Math.min(
+        0.998,
+        (1 - u) * (1 - v) * corners[0].y +
+          u * (1 - v) * corners[1].y +
+          u * v * corners[2].y +
+          (1 - u) * v * corners[3].y
+      )
+    ),
+  });
+  const t = Math.max(0.003, Math.min(0.15, insetRatio));
+  return [
+    bilinear(t, t),
+    bilinear(1 - t, t),
+    bilinear(1 - t, 1 - t),
+    bilinear(t, 1 - t),
+  ];
+}
+
+export interface ScanAspectPresetMeta {
+  id: ScanAspectPreset;
+  label: string;
+  sizeHint: string;
+  /** Portrait (short / long) aspect ratio; null for 'auto' */
+  shortOverLong: number | null;
+  /** Natural orientation hint */
+  defaultLandscape?: boolean;
+}
+
+export const SCAN_ASPECT_PRESETS: ScanAspectPresetMeta[] = [
+  { id: 'auto', label: 'Tự động', sizeHint: 'Phối cảnh chuẩn', shortOverLong: null },
+  { id: 'a4', label: 'A4', sizeHint: '210×297 mm', shortOverLong: 210 / 297 },
+  { id: 'a3', label: 'A3', sizeHint: '297×420 mm', shortOverLong: 297 / 420 },
+  { id: 'a5', label: 'A5', sizeHint: '148×210 mm', shortOverLong: 148 / 210 },
+  { id: 'b5', label: 'B5 Sách/Vở', sizeHint: '176×250 mm', shortOverLong: 176 / 250 },
+  { id: 'letter', label: 'Letter', sizeHint: '216×279 mm', shortOverLong: 215.9 / 279.4 },
+  { id: 'legal', label: 'Legal', sizeHint: '216×356 mm', shortOverLong: 215.9 / 355.6 },
+  { id: 'id-card', label: 'CCCD / Thẻ', sizeHint: '85.6×54 mm', shortOverLong: 54 / 85.6, defaultLandscape: true },
+  { id: 'passport', label: 'Hộ chiếu', sizeHint: '125×88 mm', shortOverLong: 88 / 125, defaultLandscape: true },
+  { id: 'business-card', label: 'Danh thiếp', sizeHint: '90×54 mm', shortOverLong: 54 / 90, defaultLandscape: true },
+  { id: 'receipt', label: 'Hóa đơn K80', sizeHint: '80×180 mm', shortOverLong: 80 / 180 },
+  { id: 'photo-4x6', label: 'Ảnh 10×15', sizeHint: '100×150 mm', shortOverLong: 100 / 150 },
+  { id: 'square', label: 'Vuông 1:1', sizeHint: '1 : 1', shortOverLong: 1 },
+];
 
 // Solve 8x8 linear system A * h = b for planar homography (dest -> src)
 function solveLinearSystem(A: number[][], b: number[]): number[] {
@@ -3022,6 +3352,331 @@ function applyEraseStrokesToCanvas(
   }
 }
 
+/**
+ * Estimates true physical W/H aspect ratio of a perspective-foreshortened planar rectangle
+ * (Zhang / White-Seitz principal-point formula) with safe fallback to side-length ratio.
+ */
+function estimatePerspectiveRectAspect(
+  srcPts: [number, number][],
+  imgW: number,
+  imgH: number
+): number {
+  const topW = Math.hypot(srcPts[1][0] - srcPts[0][0], srcPts[1][1] - srcPts[0][1]);
+  const botW = Math.hypot(srcPts[2][0] - srcPts[3][0], srcPts[2][1] - srcPts[3][1]);
+  const leftH = Math.hypot(srcPts[3][0] - srcPts[0][0], srcPts[3][1] - srcPts[0][1]);
+  const rightH = Math.hypot(srcPts[2][0] - srcPts[1][0], srcPts[2][1] - srcPts[1][1]);
+  const avgW = (topW + botW) * 0.5;
+  const avgH = (leftH + rightH) * 0.5;
+  const naiveAspect = avgW / Math.max(1, avgH);
+
+  // Use principal point at image center (u0, v0)
+  const u0 = imgW * 0.5;
+  const v0 = imgH * 0.5;
+  const m1x = srcPts[0][0] - u0;
+  const m1y = srcPts[0][1] - v0;
+  const m2x = srcPts[1][0] - u0;
+  const m2y = srcPts[1][1] - v0;
+  const m4x = srcPts[2][0] - u0;
+  const m4y = srcPts[2][1] - v0;
+  const m3x = srcPts[3][0] - u0;
+  const m3y = srcPts[3][1] - v0;
+
+  // Cross products for projective depth ratios k2, k3
+  const detBase = (m2x - m4x) * (m3y - m4y) - (m2y - m4y) * (m3x - m4x);
+  if (Math.abs(detBase) < 1e-3) return naiveAspect;
+
+  const k2 = ((m1x - m4x) * (m3y - m4y) - (m1y - m4y) * (m3x - m4x)) / detBase;
+  const k3 = ((m2x - m4x) * (m1y - m4y) - (m2y - m4y) * (m1x - m4x)) / detBase;
+  if (!Number.isFinite(k2) || !Number.isFinite(k3) || Math.abs(k2 - 1) + Math.abs(k3 - 1) < 0.04) {
+    return naiveAspect;
+  }
+
+  const numF =
+    -(
+      (k2 * m2x - m1x) * (k3 * m3x - m1x) +
+      (k2 * m2y - m1y) * (k3 * m3y - m1y)
+    );
+  const denF = (k2 - 1) * (k3 - 1);
+  if (Math.abs(denF) < 1e-5) return naiveAspect;
+  const fSq = numF / denF;
+  const minF = Math.min(imgW, imgH) * 0.45;
+  const maxF = Math.max(imgW, imgH) * 3.2;
+  if (!Number.isFinite(fSq) || fSq < minF * minF || fSq > maxF * maxF) {
+    return naiveAspect;
+  }
+
+  const wSq =
+    (k2 * m2x - m1x) ** 2 + (k2 * m2y - m1y) ** 2 + (k2 - 1) ** 2 * fSq;
+  const hSq =
+    (k3 * m3x - m1x) ** 2 + (k3 * m3y - m1y) ** 2 + (k3 - 1) ** 2 * fSq;
+  if (wSq <= 1 || hSq <= 1) return naiveAspect;
+
+  const estAspect = Math.sqrt(wSq / hSq);
+  // Sanity-guard against extreme noise: stay within [0.72x .. 1.38x] of naive ratio
+  if (
+    !Number.isFinite(estAspect) ||
+    estAspect < naiveAspect * 0.72 ||
+    estAspect > naiveAspect * 1.38
+  ) {
+    return naiveAspect;
+  }
+  return estAspect;
+}
+
+/**
+ * Post-Warp Smart Border Rim Trimmer + Smart Curved Edge-Bleed Cleanup:
+ * 1) Scans up to 5.5% inward from each of the 4 edges on the straightened scan to crop away
+ *    any leftover dark desk / shadow / foreign-color strips while NEVER clipping printed text.
+ * 2) Flood-cleans tiny curled-corner / bowed-edge desk slivers (<= 2.6% deep touching the rim)
+ *    smoothly into the clean interior paper color so zero dark triangles remain at edges!
+ */
+function trimAndCleanPostWarpBorders(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  if (w < 160 || h < 160) return sourceCanvas;
+  const ctx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return sourceCanvas;
+
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+
+  // 1) Measure true clean-paper reference RGB & luminance from central 16%..84% body (78th percentile)
+  const samples: { l: number; r: number; g: number; b: number }[] = [];
+  const stepX = Math.max(4, Math.floor((w * 0.68) / 36));
+  const stepY = Math.max(4, Math.floor((h * 0.68) / 36));
+  for (let y = Math.floor(h * 0.16); y < Math.floor(h * 0.84); y += stepY) {
+    for (let x = Math.floor(w * 0.16); x < Math.floor(w * 0.84); x += stepX) {
+      const p = (y * w + x) * 4;
+      const r = data[p];
+      const g = data[p + 1];
+      const b = data[p + 2];
+      const l = 0.299 * r + 0.587 * g + 0.114 * b;
+      samples.push({ l, r, g, b });
+    }
+  }
+  if (samples.length < 20) return sourceCanvas;
+  samples.sort((a, b) => a.l - b.l);
+  const refIdx = Math.floor(samples.length * 0.78);
+  const ref = samples[refIdx];
+  const paperL = ref.l;
+  const paperR = ref.r;
+  const paperG = ref.g;
+  const paperB = ref.b;
+
+  // If the scanned sheet itself is very dark (e.g. blackboard/dark card), skip white-paper rim trim
+  if (paperL < 95) return sourceCanvas;
+
+  const isForeignPixel = (p: number): boolean => {
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    const darkerBy = paperL - l;
+    const chromaDist =
+      (Math.abs(r - paperR) + Math.abs(g - paperG) + Math.abs(b - paperB)) / 3;
+    return darkerBy > 26 || (chromaDist > 28 && Math.abs(r - b - (paperR - paperB)) > 20);
+  };
+
+  const isCleanPaperPixel = (p: number): boolean => {
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    const diffL = Math.abs(l - paperL);
+    const chromaDist =
+      (Math.abs(r - paperR) + Math.abs(g - paperG) + Math.abs(b - paperB)) / 3;
+    return diffL <= 24 && chromaDist <= 22;
+  };
+
+  // 2) Scan each of the 4 sides inward up to 5.5% to detect contiguous foreign outer strips
+  const maxTrimY = Math.min(120, Math.floor(h * 0.055));
+  const maxTrimX = Math.min(120, Math.floor(w * 0.055));
+  const xSampleStep = Math.max(1, Math.floor(w / 180));
+  const ySampleStep = Math.max(1, Math.floor(h / 180));
+
+  const isForeignRow = (y: number): boolean => {
+    let foreign = 0;
+    let clean = 0;
+    let total = 0;
+    let lSum = 0;
+    const x0 = Math.floor(w * 0.06);
+    const x1 = Math.ceil(w * 0.94);
+    for (let x = x0; x < x1; x += xSampleStep) {
+      const p = (y * w + x) * 4;
+      if (isForeignPixel(p)) foreign++;
+      if (isCleanPaperPixel(p)) clean++;
+      lSum += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+      total++;
+    }
+    if (total === 0) return false;
+    const fFrac = foreign / total;
+    const cFrac = clean / total;
+    const meanL = lSum / total;
+    // Printed text lines still have >= 65% clean white paper pixels!
+    // Foreign desk/shadow rims have low cleanPaperRatio (< 0.42) & high foreign/darkness.
+    return (fFrac >= 0.48 && cFrac <= 0.4) || (meanL < paperL - 24 && cFrac <= 0.44);
+  };
+
+  const isForeignCol = (x: number): boolean => {
+    let foreign = 0;
+    let clean = 0;
+    let total = 0;
+    let lSum = 0;
+    const y0 = Math.floor(h * 0.06);
+    const y1 = Math.ceil(h * 0.94);
+    for (let y = y0; y < y1; y += ySampleStep) {
+      const p = (y * w + x) * 4;
+      if (isForeignPixel(p)) foreign++;
+      if (isCleanPaperPixel(p)) clean++;
+      lSum += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+      total++;
+    }
+    if (total === 0) return false;
+    const fFrac = foreign / total;
+    const cFrac = clean / total;
+    const meanL = lSum / total;
+    return (fFrac >= 0.48 && cFrac <= 0.4) || (meanL < paperL - 24 && cFrac <= 0.44);
+  };
+
+  const scanSideTrim = (maxD: number, checkFn: (d: number) => boolean): number => {
+    let lastBad = -1;
+    let consecutiveClean = 0;
+    for (let d = 0; d < maxD; d++) {
+      if (checkFn(d)) {
+        lastBad = d;
+        consecutiveClean = 0;
+      } else {
+        consecutiveClean++;
+        if (consecutiveClean >= 3) break;
+      }
+    }
+    if (lastBad < 0) return 0;
+    // Add 2px clean safety shave right past the dark rim transition
+    return Math.min(maxD, lastBad + 2);
+  };
+
+  const trimT = scanSideTrim(maxTrimY, (d) => isForeignRow(d));
+  const trimB = scanSideTrim(maxTrimY, (d) => isForeignRow(h - 1 - d));
+  const trimL = scanSideTrim(maxTrimX, (d) => isForeignCol(d));
+  const trimR = scanSideTrim(maxTrimX, (d) => isForeignCol(w - 1 - d));
+
+  let workCanvas = sourceCanvas;
+  if (trimT > 0 || trimB > 0 || trimL > 0 || trimR > 0) {
+    const nw = Math.max(80, w - trimL - trimR);
+    const nh = Math.max(80, h - trimT - trimB);
+    const trimmed = document.createElement('canvas');
+    trimmed.width = nw;
+    trimmed.height = nh;
+    const tCtx = trimmed.getContext('2d', { willReadFrequently: true });
+    if (tCtx) {
+      tCtx.drawImage(sourceCanvas, trimL, trimT, nw, nh, 0, 0, nw, nh);
+      workCanvas = trimmed;
+    }
+  }
+
+  // 3) Smart Edge-Bleed Cleanup (Curved-Paper / Curled-Corner Desk Sliver Removal):
+  // Flood-fills inward ONLY from foreign pixels touching the 4 outer edges, strictly capped
+  // at 2.6% depth so curled dark corner triangles vanish cleanly into paper tone without touching text!
+  const cw = workCanvas.width;
+  const ch = workCanvas.height;
+  const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+  if (!wCtx) return workCanvas;
+  const cImg = wCtx.getImageData(0, 0, cw, ch);
+  const cd = cImg.data;
+
+  const maxBand = Math.max(6, Math.min(48, Math.round(Math.min(cw, ch) * 0.026)));
+  const visited = new Uint8Array(cw * ch);
+  const queue = new Int32Array(cw * ch);
+  let qHead = 0;
+  let qTail = 0;
+
+  const isEdgeForeign = (idx: number): boolean => {
+    const p = idx * 4;
+    const r = cd[p];
+    const g = cd[p + 1];
+    const b = cd[p + 2];
+    const l = 0.299 * r + 0.587 * g + 0.114 * b;
+    const darker = paperL - l;
+    const cDist = (Math.abs(r - paperR) + Math.abs(g - paperG) + Math.abs(b - paperB)) / 3;
+    return darker > 30 || cDist > 34;
+  };
+
+  const trySeed = (x: number, y: number) => {
+    const idx = y * cw + x;
+    if (visited[idx]) return;
+    if (isEdgeForeign(idx)) {
+      visited[idx] = 1;
+      queue[qTail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < cw; x++) {
+    trySeed(x, 0);
+    trySeed(x, ch - 1);
+  }
+  for (let y = 1; y < ch - 1; y++) {
+    trySeed(0, y);
+    trySeed(cw - 1, y);
+  }
+
+  while (qHead < qTail) {
+    const cur = queue[qHead++];
+    const cx = cur % cw;
+    const cy = (cur / cw) | 0;
+    const tryNext = (nx: number, ny: number) => {
+      if (nx < 0 || nx >= cw || ny < 0 || ny >= ch) return;
+      const distToRim = Math.min(nx, cw - 1 - nx, ny, ch - 1 - ny);
+      if (distToRim > maxBand) return;
+      const nIdx = ny * cw + nx;
+      if (visited[nIdx]) return;
+      if (isEdgeForeign(nIdx)) {
+        visited[nIdx] = 1;
+        queue[qTail++] = nIdx;
+      }
+    };
+    tryNext(cx - 1, cy);
+    tryNext(cx + 1, cy);
+    tryNext(cx, cy - 1);
+    tryNext(cx, cy + 1);
+  }
+
+  // Only replace if edge-bleed region is a realistic thin rim (< 3.5% of page area)
+  if (qTail > 0 && qTail < cw * ch * 0.035) {
+    const fillR = clampByte(Math.min(255, paperR + 8));
+    const fillG = clampByte(Math.min(255, paperG + 8));
+    const fillB = clampByte(Math.min(255, paperB + 8));
+    for (let i = 0; i < qTail; i++) {
+      const p = queue[i] * 4;
+      cd[p] = fillR;
+      cd[p + 1] = fillG;
+      cd[p + 2] = fillB;
+    }
+    // 1px soft feather around cleaned edge-bleed boundary for zero jagged transitions
+    for (let i = 0; i < qTail; i++) {
+      const idx = queue[i];
+      const cx = idx % cw;
+      const cy = (idx / cw) | 0;
+      const neighbors = [
+        cx > 0 ? idx - 1 : -1,
+        cx < cw - 1 ? idx + 1 : -1,
+        cy > 0 ? idx - cw : -1,
+        cy < ch - 1 ? idx + cw : -1,
+      ];
+      for (const nIdx of neighbors) {
+        if (nIdx >= 0 && !visited[nIdx]) {
+          const np = nIdx * 4;
+          cd[np] = clampByte(cd[np] * 0.45 + fillR * 0.55);
+          cd[np + 1] = clampByte(cd[np + 1] * 0.45 + fillG * 0.55);
+          cd[np + 2] = clampByte(cd[np + 2] * 0.45 + fillB * 0.55);
+        }
+      }
+    }
+    wCtx.putImageData(cImg, 0, 0);
+  }
+
+  return workCanvas;
+}
+
 export async function processScanPage(options: {
   originalDataUrl: string;
   corners: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
@@ -3033,6 +3688,8 @@ export async function processScanPage(options: {
   rotation: number;
   skewAngle?: number; // fine deskew in degrees (-8..+8)
   eraseStrokes?: ScanEraseStroke[];
+  autoTrimBorder?: boolean; // default true — smart post-warp foreign rim trim + curved edge cleanup
+  aspectPreset?: ScanAspectPreset; // default 'auto' (perspective-corrected ratio) or any of 12 named paper sizes
   maxDimension?: number;
 }): Promise<{ dataUrl: string; width: number; height: number }> {
   const {
@@ -3046,6 +3703,8 @@ export async function processScanPage(options: {
     rotation,
     skewAngle = 0,
     eraseStrokes,
+    autoTrimBorder = true,
+    aspectPreset = 'auto',
     maxDimension = 2800,
   } = options;
 
@@ -3079,6 +3738,24 @@ export async function processScanPage(options: {
 
     let outW = Math.max(120, Math.round(Math.max(topW, botW)));
     let outH = Math.max(120, Math.round(Math.max(leftH, rightH)));
+
+    // Perspective-Corrected Aspect Ratio OR Explicit Paper/Card Preset (13 diverse document types!)
+    const presetMeta = SCAN_ASPECT_PRESETS.find((p) => p.id === aspectPreset);
+    const estAspect = estimatePerspectiveRectAspect(srcPts, srcW, srcH);
+    let targetAspect = estAspect;
+    if (presetMeta && presetMeta.shortOverLong !== null) {
+      const isLandscape = estAspect > 1.04;
+      targetAspect = isLandscape ? 1 / presetMeta.shortOverLong : presetMeta.shortOverLong;
+    }
+    const maxEdgeRaw = Math.max(outW, outH);
+    if (targetAspect >= 1) {
+      outW = Math.max(120, Math.round(maxEdgeRaw));
+      outH = Math.max(120, Math.round(maxEdgeRaw / targetAspect));
+    } else {
+      outH = Math.max(120, Math.round(maxEdgeRaw));
+      outW = Math.max(120, Math.round(maxEdgeRaw * targetAspect));
+    }
+
     const rawLong = Math.max(outW, outH);
 
     // Upscale distant/small crops via Catmull-Rom bicubic (up to 2.2x, target >= 1800px long side)
@@ -3197,6 +3874,11 @@ export async function processScanPage(options: {
     }
 
     warpCtx.putImageData(dstImgData, 0, 0);
+
+    // Post-Warp Smart Foreign Border Trimmer + Curved Edge-Bleed Cleanup
+    if (autoTrimBorder && maxDimension > 300) {
+      warpedCanvas = trimAndCleanPostWarpBorders(warpedCanvas);
+    }
   }
 
   // Apply natural document filter + dual-scale luminance text sharpening (extra clarity for anti-glare sleeve!)

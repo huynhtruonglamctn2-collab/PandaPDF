@@ -87,6 +87,21 @@ export interface ScanEraseStroke {
   radius: number; // normalized brush radius relative to min(width, height), e.g. 0.02..0.07
 }
 
+export type ScanAspectPreset =
+  | 'auto'
+  | 'a4'
+  | 'a3'
+  | 'a5'
+  | 'b5'
+  | 'letter'
+  | 'legal'
+  | 'id-card'
+  | 'passport'
+  | 'business-card'
+  | 'receipt'
+  | 'photo-4x6'
+  | 'square';
+
 export interface ScanPage {
   id: string;
   originalDataUrl: string;
@@ -100,6 +115,8 @@ export interface ScanPage {
   rotation: number; // 0, 90, 180, 270
   skewAngle?: number; // fine auto-deskew angle in degrees (-8..+8)
   eraseStrokes?: ScanEraseStroke[]; // CamScanner-style Magic Eraser (finger/stain removal)
+  autoTrimBorder?: boolean; // Post-warp automatic foreign border & curved-edge bleed cleanup (default true)
+  aspectPreset?: ScanAspectPreset; // Target paper/card proportion (default 'auto' perspective-corrected)
   width: number;
   height: number;
   label?: string;

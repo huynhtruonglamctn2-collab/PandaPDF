@@ -54,6 +54,7 @@ import { PANDA_ASSETS, PDF24_TOOLS } from '../constants/assets';
 import {
   DEFAULT_CORNERS,
   DEFAULT_INK_LAYER,
+  SCAN_ASPECT_PRESETS,
   combineIdCardOnA4,
   combineImagesGridOnA4,
   detectDocumentCornersFromDataUrl,
@@ -63,6 +64,8 @@ import {
   imageFileToNormalizedDataUrl,
   isImageFile,
   processScanPage,
+  refineDocumentCornersHighRes,
+  shrinkQuadInward,
   splitBookSpreadPage,
 } from '../lib/imageProcessing';
 import { dataUrlToDpiJpegBlob, imagesToPdf } from '../lib/pdfEngine';
@@ -89,6 +92,7 @@ import {
   PageSizeOption,
   PdfDpiOption,
   SavedDocument,
+  ScanAspectPreset,
   ScanDraft,
   ScanEraseStroke,
   ScanMode,
@@ -1010,14 +1014,20 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         let wasAutoCropped = false;
 
         if (presetCorners) {
-          corners = presetCorners;
+          corners = await refineDocumentCornersHighRes(dataUrl, presetCorners, {
+            plasticSleeve: mode === 'plastic-sleeve',
+            maxSearchPct: 0.032,
+          });
           wasAutoCropped = true;
         } else if (autoCornerCrop) {
           const detected = await detectDocumentCornersFromDataUrl(dataUrl, {
             plasticSleeve: mode === 'plastic-sleeve',
           });
           if (detected.detected) {
-            corners = detected.corners;
+            corners = await refineDocumentCornersHighRes(dataUrl, detected.corners, {
+              plasticSleeve: mode === 'plastic-sleeve',
+              maxSearchPct: 0.025,
+            });
             wasAutoCropped = true;
           }
         }
@@ -1032,6 +1042,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           contrast: mode === 'receipt' ? 6 : 0,
           sharpness: defaultSharpness,
           rotation: 0,
+          autoTrimBorder: true,
+          aspectPreset: 'auto',
         });
 
         const newPage: ScanPage = {
@@ -1045,6 +1057,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           contrast: mode === 'receipt' ? 6 : 0,
           sharpness: defaultSharpness,
           rotation: 0,
+          autoTrimBorder: true,
+          aspectPreset: 'auto',
           width: processed.width,
           height: processed.height,
           label,
@@ -1224,16 +1238,26 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     captureQueueRef.current = captureQueueRef.current
       .then(async () => {
         let finalCorners: Quad = initialCorners;
-        if (!lockedCorners && captureAutoCrop) {
+        if (captureAutoCrop) {
           try {
-            const detected = await detectDocumentCornersFromDataUrl(dataUrl, {
-              plasticSleeve: captureMode === 'plastic-sleeve',
-            });
-            if (detected.detected) {
-              finalCorners = detected.corners;
+            if (lockedCorners) {
+              // Post-Shutter High-Res Re-Refine (640px): eliminates 220px rounding drift & shutter hand-shake!
+              finalCorners = await refineDocumentCornersHighRes(dataUrl, lockedCorners, {
+                plasticSleeve: captureMode === 'plastic-sleeve',
+              });
+            } else {
+              const detected = await detectDocumentCornersFromDataUrl(dataUrl, {
+                plasticSleeve: captureMode === 'plastic-sleeve',
+              });
+              if (detected.detected) {
+                finalCorners = await refineDocumentCornersHighRes(dataUrl, detected.corners, {
+                  plasticSleeve: captureMode === 'plastic-sleeve',
+                  maxSearchPct: 0.025,
+                });
+              }
             }
           } catch {
-            // Keep full frame if detection fails
+            // Keep initial corners cleanly if refinement fails
           }
         }
 
@@ -1259,6 +1283,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             contrast: 0,
             sharpness: defaultSharpness,
             rotation: 0,
+            autoTrimBorder: true,
+            aspectPreset: 'auto',
             width: split.left.width,
             height: split.left.height,
             label: 'Sách — Trang trái',
@@ -1273,6 +1299,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             contrast: 0,
             sharpness: defaultSharpness,
             rotation: 0,
+            autoTrimBorder: true,
+            aspectPreset: 'auto',
             width: split.right.width,
             height: split.right.height,
             label: 'Sách — Trang phải',
@@ -1295,6 +1323,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           contrast: captureMode === 'receipt' ? 6 : 0,
           sharpness: defaultSharpness,
           rotation: 0,
+          autoTrimBorder: true,
+          aspectPreset: 'auto',
         });
 
         latestCornersByIdRef.current.set(pageId, finalCorners);
@@ -1826,6 +1856,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         rotation: updated.rotation,
         skewAngle: updated.skewAngle ?? 0,
         eraseStrokes: updated.eraseStrokes,
+        autoTrimBorder: updated.autoTrimBorder ?? true,
+        aspectPreset: updated.aspectPreset ?? 'auto',
       });
       updated.processedDataUrl = processed.dataUrl;
       updated.width = processed.width;
@@ -1857,6 +1889,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           rotation: p.rotation,
           skewAngle: p.skewAngle ?? 0,
           eraseStrokes: p.eraseStrokes,
+          autoTrimBorder: p.autoTrimBorder ?? true,
+          aspectPreset: p.aspectPreset ?? 'auto',
         });
         updatedAll.push({
           ...p,
@@ -2035,12 +2069,17 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     if (!activePage) return;
     setIsProcessing(true);
     try {
+      const plastic = mode === 'plastic-sleeve' || activePage.filter === 'anti-glare';
       const det = await detectDocumentCornersFromDataUrl(activePage.originalDataUrl, {
-        plasticSleeve: mode === 'plastic-sleeve' || activePage.filter === 'anti-glare',
+        plasticSleeve: plastic,
       });
       if (det.detected) {
-        cropHistory.set(det.corners);
-        onNotify('Đã tự động tìm thấy 4 góc trang giấy!');
+        const refined = await refineDocumentCornersHighRes(activePage.originalDataUrl, det.corners, {
+          plasticSleeve: plastic,
+          maxSearchPct: 0.028,
+        });
+        cropHistory.set(refined);
+        onNotify('Đã tự động khóa sát 4 mép giấy (tinh chỉnh HD)!');
       } else {
         cropHistory.set(DEFAULT_CORNERS.map((c) => ({ ...c })) as Quad);
         onNotify('Trang giấy khó tách nền — bạn kéo nhẹ 4 góc hoặc 4 cạnh xanh để căn chỉnh nhé.');
@@ -2048,6 +2087,11 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     } finally {
       setIsProcessing(false);
     }
+  };
+
+  const handleShrinkCropInward = () => {
+    cropHistory.set(shrinkQuadInward(draftCorners, 0.01));
+    onNotify('Đã thu gọn cả 4 cạnh vào thêm 1% để cắt sạch viền thừa.');
   };
 
   const handleCropPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2089,9 +2133,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
 
   const applyPerspectiveCrop = async (advanceToNextPage = false) => {
     if (!activePage) return;
-    if (cornersDiffer(activePage.corners, draftCorners)) {
-      await updateActivePage({ corners: draftCorners });
-    }
+    await updateActivePage({ corners: draftCorners });
     if (advanceToNextPage && activeIndex < pages.length - 1) {
       const nextIdx = activeIndex + 1;
       setActiveIndex(nextIdx);
@@ -3943,20 +3985,30 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                     </svg>
                   </div>
 
-                  {/* Pixel-Exact 2.4x Zoomed Magnifier Loupe (Crosshair locked 1:1 to dragged corner/edge) */}
+                  {/* Pixel-Exact 2.6x Zoomed Magnifier Loupe (Crosshair locked 1:1 to dragged corner/edge) */}
                   {activeDraggingPoint && (() => {
                     const boxRect = cropBoxRef.current?.getBoundingClientRect();
                     const boxW = boxRect?.width || cropBoxRef.current?.clientWidth || 300;
                     const boxH = boxRect?.height || cropBoxRef.current?.clientHeight || 400;
-                    const loupeZoom = 2.4;
+                    const loupeZoom = 2.6;
                     const scaledW = boxW * loupeZoom;
                     const scaledH = boxH * loupeZoom;
                     const ptX = activeDraggingPoint.x * boxW;
                     const ptY = activeDraggingPoint.y * boxH;
                     const loupeLeft =
-                      boxW <= 116 ? boxW / 2 : Math.min(boxW - 58, Math.max(58, ptX));
-                    const hasRoomAbove = boxRect ? boxRect.top + ptY > 155 : ptY > 116;
-                    const loupeTop = hasRoomAbove ? ptY - 92 : ptY + 92;
+                      boxW <= 124 ? boxW / 2 : Math.min(boxW - 62, Math.max(62, ptX));
+                    const hasRoomAbove = boxRect ? boxRect.top + ptY > 165 : ptY > 124;
+                    const loupeTop = hasRoomAbove ? ptY - 96 : ptY + 96;
+                    const dragBadge =
+                      cropDragTarget?.kind === 'corner'
+                        ? ['Góc trên-trái', 'Góc trên-phải', 'Góc dưới-phải', 'Góc dưới-trái'][
+                            cropDragTarget.index
+                          ]
+                        : cropDragTarget?.kind === 'edge'
+                        ? ['Cạnh trên', 'Cạnh phải', 'Cạnh dưới', 'Cạnh trái'][
+                            cropDragTarget.edgeIndex
+                          ]
+                        : '';
 
                     return (
                       <div
@@ -3964,9 +4016,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                           left: `${loupeLeft}px`,
                           top: `${loupeTop}px`,
                         }}
-                        className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-28 h-28 rounded-full border-[3px] border-white bg-[#111513] shadow-[0_12px_32px_rgba(0,0,0,0.65)] overflow-hidden z-30"
+                        className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 w-[120px] h-[120px] rounded-full border-[3px] border-white bg-[#111513] shadow-[0_12px_32px_rgba(0,0,0,0.7)] overflow-hidden z-30"
                       >
-                        {/* Exact 2.4x magnified photo + crop boundary centered strictly on activeDraggingPoint */}
+                        {/* Exact 2.6x magnified photo + crop boundary centered strictly on activeDraggingPoint */}
                         <div
                           style={{
                             width: `${scaledW}px`,
@@ -4005,8 +4057,15 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                           <div className="h-full w-px bg-[#4ADE80]/85 shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
                         </div>
                         <div className="absolute inset-0 flex items-center justify-center">
-                          <div className="w-3 h-3 rounded-full border-[1.5px] border-[#4ADE80] shadow-[0_0_0_1px_rgba(0,0,0,0.75)]" />
+                          <div className="w-3.5 h-3.5 rounded-full border-[1.5px] border-[#4ADE80] shadow-[0_0_0_1px_rgba(0,0,0,0.75)]" />
                         </div>
+                        {dragBadge && (
+                          <div className="absolute bottom-1.5 inset-x-0 flex justify-center">
+                            <span className="rounded-full bg-black/75 px-2 py-0.5 text-[9px] font-bold text-[#4ADE80] whitespace-nowrap">
+                              {dragBadge} · 2.6×
+                            </span>
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
@@ -4837,6 +4896,66 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                     className="w-full accent-[#4ADE80]"
                   />
                 </div>
+
+                {/* Smart Border Trim & Diverse 13 Paper/Card Aspect Presets */}
+                <div className="space-y-2.5 pt-2 border-t border-white/10">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <span className="block text-xs font-bold text-white/90">
+                        Tự gọt sạch viền thừa &amp; tẩy rìa cong
+                      </span>
+                      <span className="block text-[10px] text-white/50">
+                        Loại bỏ dải mặt bàn / bóng mép còn sót sau khi nắn phẳng
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={activePage.autoTrimBorder ?? true}
+                      onClick={() =>
+                        updateActivePage({ autoTrimBorder: !(activePage.autoTrimBorder ?? true) })
+                      }
+                      className={`relative shrink-0 w-10 h-6 rounded-full transition-colors ${
+                        (activePage.autoTrimBorder ?? true) ? 'bg-[#2F855A]' : 'bg-white/20'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                          (activePage.autoTrimBorder ?? true) ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-white/75">
+                      <span>Loại giấy / Tỉ lệ khung ({SCAN_ASPECT_PRESETS.length} chuẩn)</span>
+                      <span className="text-[10px] font-mono text-[#4ADE80]">
+                        {SCAN_ASPECT_PRESETS.find((p) => p.id === (activePage.aspectPreset ?? 'auto'))
+                          ?.sizeHint || 'Phối cảnh chuẩn'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
+                      {SCAN_ASPECT_PRESETS.map((preset) => {
+                        const selected = (activePage.aspectPreset ?? 'auto') === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => updateActivePage({ aspectPreset: preset.id })}
+                            className={`shrink-0 min-h-[34px] px-2.5 rounded-xl text-[11px] font-bold transition-colors whitespace-nowrap ${
+                              selected
+                                ? 'bg-[#2F855A] text-white'
+                                : 'bg-white/8 text-white/80 hover:bg-white/15'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -5083,39 +5202,105 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           {/* Bottom Bar: Switches cleanly between 4-Corner Crop Actions OR 5-Icon vFlat Main Dock */}
           <footer className="relative z-40 bg-[#0B0D0C] border-t border-white/10 pb-safe shrink-0">
             {isCropping ? (
-              <div className="max-w-2xl mx-auto h-[68px] px-2.5 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-2">
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={handleAutoDetectInCropper}
-                    disabled={isProcessing}
-                    className="min-h-[42px] px-2.5 sm:px-3 rounded-xl bg-white/10 hover:bg-white/18 text-xs font-bold text-[#4ADE80] inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <Wand2 className="w-4 h-4 shrink-0" />
-                    <span>Tự nhận mép</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => cropHistory.set(FULL_FRAME_CORNERS.map((c) => ({ ...c })) as Quad)}
-                    className="min-h-[42px] px-2.5 sm:px-3 rounded-xl bg-white/8 hover:bg-white/15 text-xs font-semibold text-white/85 whitespace-nowrap"
-                  >
-                    Toàn ảnh
-                  </button>
+              <div className="max-w-2xl mx-auto px-2.5 sm:px-4 py-2 space-y-2">
+                {/* 13 Diverse Paper/Document Aspect Ratio Presets Strip */}
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  <span className="shrink-0 text-[10px] font-bold text-white/55 pr-1 whitespace-nowrap">
+                    Loại giấy:
+                  </span>
+                  {SCAN_ASPECT_PRESETS.map((preset) => {
+                    const selected = (activePage.aspectPreset ?? 'auto') === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        title={preset.sizeHint}
+                        onClick={() => {
+                          setPages((prev) =>
+                            prev.map((p, idx) =>
+                              idx === activeIndex ? { ...p, aspectPreset: preset.id as ScanAspectPreset } : p
+                            )
+                          );
+                        }}
+                        className={`shrink-0 h-7 px-2.5 rounded-lg text-[11px] font-bold transition-colors whitespace-nowrap ${
+                          selected
+                            ? 'bg-[#2F855A] text-white'
+                            : 'bg-white/8 text-white/75 hover:bg-white/15'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
                 </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => applyPerspectiveCrop(false)}
-                    disabled={isProcessing}
-                    className="min-h-[42px] px-3.5 sm:px-4 rounded-xl bg-[#2F855A] hover:bg-[#246A47] text-xs font-bold text-white inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    {isProcessing ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Check className="w-4 h-4 shrink-0" />
-                    )}
-                    <span>{pages.length > 1 ? 'Xong · Lọc màu' : 'Áp dụng'}</span>
-                  </button>
+
+                {/* Primary Crop Controls Row */}
+                <div className="flex items-center justify-between gap-1.5 sm:gap-2">
+                  <div className="flex items-center gap-1 sm:gap-1.5 overflow-x-auto no-scrollbar">
+                    <button
+                      type="button"
+                      onClick={handleAutoDetectInCropper}
+                      disabled={isProcessing}
+                      className="min-h-[40px] px-2.5 sm:px-3 rounded-xl bg-white/10 hover:bg-white/18 text-xs font-bold text-[#4ADE80] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Tự nhận mép</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleShrinkCropInward}
+                      title="Co đều cả 4 cạnh vào thêm 1% để cắt sạch viền thừa"
+                      className="min-h-[40px] px-2.5 rounded-xl bg-white/10 hover:bg-white/18 text-xs font-bold text-white/90 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Crop className="w-3.5 h-3.5 text-[#4ADE80] shrink-0" />
+                      <span>Thu gọn 1%</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !(activePage.autoTrimBorder ?? true);
+                        setPages((prev) =>
+                          prev.map((p, idx) =>
+                            idx === activeIndex ? { ...p, autoTrimBorder: next } : p
+                          )
+                        );
+                        onNotify(
+                          next
+                            ? 'Đã bật tự gọt viền nền thừa & tẩy rìa cong.'
+                            : 'Đã tắt tự gọt viền — giữ đúng tuyệt đối khung bạn kéo.'
+                        );
+                      }}
+                      className={`min-h-[40px] px-2.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+                        (activePage.autoTrimBorder ?? true)
+                          ? 'bg-[#2F855A]/30 text-[#4ADE80] border border-[#4ADE80]/35'
+                          : 'bg-white/8 text-white/60 hover:bg-white/15'
+                      }`}
+                    >
+                      Gọt viền: {(activePage.autoTrimBorder ?? true) ? 'Bật' : 'Tắt'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cropHistory.set(FULL_FRAME_CORNERS.map((c) => ({ ...c })) as Quad)}
+                      className="min-h-[40px] px-2.5 rounded-xl bg-white/8 hover:bg-white/15 text-xs font-semibold text-white/80 whitespace-nowrap shrink-0"
+                    >
+                      Toàn ảnh
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => applyPerspectiveCrop(false)}
+                      disabled={isProcessing}
+                      className="min-h-[40px] px-3.5 sm:px-4 rounded-xl bg-[#2F855A] hover:bg-[#246A47] text-xs font-bold text-white inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      {isProcessing ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Check className="w-4 h-4 shrink-0" />
+                      )}
+                      <span>{pages.length > 1 ? 'Xong · Lọc màu' : 'Áp dụng'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : isErasing ? (
