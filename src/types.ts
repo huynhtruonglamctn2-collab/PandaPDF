@@ -47,6 +47,7 @@ export interface ToolDefinition {
 
 export type ScanMode =
   | 'document'
+  | 'screen'
   | 'plastic-sleeve'
   | 'book'
   | 'id-card'
@@ -55,6 +56,12 @@ export type ScanMode =
 
 export type FilterPreset =
   | 'whiten'
+  | 'enhanced-color'
+  | 'shadow-removal'
+  | 'clahe'
+  | 'adaptive-threshold'
+  | 'denoise'
+  | 'screen-enhance'
   | 'anti-glare'
   | 'ink-layer'
   | 'stamp-sign'
@@ -117,6 +124,8 @@ export interface ScanPage {
   eraseStrokes?: ScanEraseStroke[]; // CamScanner-style Magic Eraser (finger/stain removal)
   autoTrimBorder?: boolean; // Post-warp automatic foreign border & curved-edge bleed cleanup (default true)
   aspectPreset?: ScanAspectPreset; // Target paper/card proportion (default 'auto' perspective-corrected)
+  detectionMode?: 'document' | 'screen'; // Document Mode vs Screen Mode pipeline flag
+  autoDenoise?: boolean; // Optional edge-preserving bilateral denoising before enhancement
   width: number;
   height: number;
   label?: string;

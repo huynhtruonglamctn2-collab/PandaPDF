@@ -54,11 +54,15 @@ import { PANDA_ASSETS, PDF24_TOOLS } from '../constants/assets';
 import {
   DEFAULT_CORNERS,
   DEFAULT_INK_LAYER,
+  DEFAULT_SCANNER_FLAGS,
   SCAN_ASPECT_PRESETS,
+  ScanDetectionMode,
+  ScannerPipelineFlags,
+  TemporalCornerTracker,
   combineIdCardOnA4,
   combineImagesGridOnA4,
   detectDocumentCornersFromDataUrl,
-  detectDocumentCornersFromSource,
+  detectDocumentCornersWithFrame,
   detectMicroSkewAngle,
   generateFilterThumbnails,
   imageFileToNormalizedDataUrl,
@@ -115,7 +119,8 @@ interface ScannerWorkspaceProps {
 }
 
 const SCAN_MODES: { id: ScanMode; label: string; hint: string }[] = [
-  { id: 'document', label: 'Tài liệu A3/A4', hint: 'Tự canh 4 góc (kể cả giấy xếp chồng), làm trắng sâu & nét chữ.' },
+  { id: 'document', label: 'Tài liệu A3/A4', hint: 'Chế độ Tài liệu — ưu tiên vùng chữ/bảng biểu, bắt sát 4 góc & phân biệt bàn/vật thể.' },
+  { id: 'screen', label: 'Màn hình / Slide', hint: 'Chế độ Màn hình — bắt chính xác 4 góc máy chiếu, màn hình PC/TV, khử chói & nắn phối cảnh slide.' },
   { id: 'plastic-sleeve', label: 'Bìa bóng / Plastic', hint: 'Tự tắt flash, khử lóa phản xạ đèn trên túi nilon/ép plastic & cứu chữ bị bạc.' },
   { id: 'book', label: 'Sách 2 trang', hint: 'Chụp 1 lần 2 trang mở liền, tự tách đôi thành 2 trang & xóa bóng gáy sách.' },
   { id: 'id-card', label: 'CCCD 2 mặt', hint: 'Chụp mặt trước & mặt sau, tự ghép chuẩn lên 1 trang A4.' },
@@ -132,6 +137,12 @@ const FILTERS: {
   group: Exclude<FilterGroup, 'all'>;
 }[] = [
   { id: 'whiten', label: 'Tự làm trắng', desc: 'Xóa bóng mờ, trắng nền giấy, giữ rõ con dấu & chữ ký', group: 'color' },
+  { id: 'enhanced-color', label: 'Màu nâng cao', desc: 'Enhanced Color — tăng cường màu sắc, độ tương phản & làm sạch nền tự nhiên', group: 'color' },
+  { id: 'shadow-removal', label: 'Xóa bóng đổ', desc: 'Shadow Removal — loại bỏ bóng tay/điện thoại đồng thời giữ trọn màu gốc', group: 'color' },
+  { id: 'clahe', label: 'CLAHE cục bộ', desc: 'Tăng tương phản cục bộ cho bản vẽ kỹ thuật, bảng biểu & chữ nhỏ thiếu sáng', group: 'color' },
+  { id: 'adaptive-threshold', label: 'Ngưỡng thích ứng', desc: 'Adaptive Threshold (Sauvola) — xử lý nền sáng không đều, chữ nhỏ & bảng siêu nét', group: 'mono' },
+  { id: 'denoise', label: 'Khử nhiễu mịn', desc: 'Bilateral Denoising — khử hạt nhiễu thiếu sáng mà vẫn giữ sắc nét chữ nhỏ', group: 'color' },
+  { id: 'screen-enhance', label: 'Tối ưu Màn hình', desc: 'Chuyên biệt cho slide máy chiếu & màn hình (giữ chuẩn cả slide nền tối & sáng)', group: 'color' },
   { id: 'anti-glare', label: 'Khử chói bìa bóng', desc: 'Chuyên trị bìa bóng/ép plastic — trừ lóa phản xạ đèn & phục hồi chữ đen, dấu đỏ', group: 'color' },
   { id: 'magic', label: 'Magic Color Pro', desc: 'Kiểu CamScanner — nền trắng tinh 255, chữ đen đậm, rực dấu đỏ & bút màu', group: 'color' },
   { id: 'ink-layer', label: 'Lớp xanh & đỏ', desc: 'Nhận diện & tách lớp chữ ký bút xanh, dấu đỏ trên nền trắng chữ đen sắc nét', group: 'color' },
@@ -140,12 +151,12 @@ const FILTERS: {
   { id: 'vivid-doc', label: 'Màu tài liệu', desc: 'Rực rỡ, giữ chi tiết ảnh & biểu đồ màu sắc nét', group: 'color' },
   { id: 'lighten', label: 'Sáng nhẹ', desc: 'Cứu ảnh chụp thiếu sáng mềm mại, không gắt', group: 'color' },
   { id: 'warm-book', label: 'Sách dịu mắt', desc: 'Kiểu vFlat Book — nền giấy kem ấm chống chói khi đọc', group: 'color' },
-  { id: 'bw', label: 'Trắng đen nét', desc: 'Chữ đen sắc sảo, nền trắng sạch chống răng cưa dấu', group: 'mono' },
+  { id: 'bw', label: 'Trắng đen nét', desc: 'Black & White — chữ đen sắc sảo, nền trắng sạch chống răng cưa dấu', group: 'mono' },
   { id: 'bw-eco', label: 'B&W Nhẹ mực', desc: 'Kiểu B&W2 — lọc sạch nhiễu nền, tối ưu khi in giấy', group: 'mono' },
   { id: 'bw-bold', label: 'Đậm chữ hóa đơn', desc: 'Kéo đậm chữ mờ, hóa đơn in nhiệt & nét bút chì nhạt', group: 'mono' },
   { id: 'gray-clean', label: 'Xám xóa nền', desc: 'Kiểu vFlat Gray — xóa bóng nền trắng, chữ xám mượt', group: 'mono' },
-  { id: 'grayscale', label: 'Thang xám', desc: 'Đen trắng trung thực, giữ chuyển sắc ảnh chân dung', group: 'mono' },
-  { id: 'original', label: 'Ảnh gốc', desc: 'Giữ nguyên màu gốc từ camera chưa qua bộ lọc', group: 'color' },
+  { id: 'grayscale', label: 'Thang xám', desc: 'Grayscale — đen trắng trung thực, giữ chuyển sắc ảnh chân dung', group: 'mono' },
+  { id: 'original', label: 'Ảnh gốc', desc: 'Original Color — giữ nguyên màu gốc từ camera chưa qua bộ lọc', group: 'color' },
 ];
 
 const ALL_FILTER_IDS: FilterPreset[] = FILTERS.map((f) => f.id);
@@ -263,11 +274,16 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const [cameraZoom, setCameraZoom] = useState(1);
   const [focusRing, setFocusRing] = useState<{ x: number; y: number; locked: boolean } | null>(null);
 
-  // Live CV Corner Tracking & Optical Sharpness / Glare Guard state inside fullscreen camera
+  // Live CV Corner Tracking, Temporal Stabilizer & 6-Gate Smart Quality Guard state
   const [cornerDetected, setCornerDetected] = useState(false);
   const [steadyProgress, setSteadyProgress] = useState(0); // 0..100 for auto-capture lock
   const [focusSharp, setFocusSharp] = useState(true);
   const [glareWarning, setGlareWarning] = useState(false);
+  const [autoCaptureHint, setAutoCaptureHint] = useState<string>('');
+  const [cvFlags, setCvFlags] = useState<ScannerPipelineFlags>(DEFAULT_SCANNER_FLAGS);
+  const cvFlagsRef = useRef<ScannerPipelineFlags>(cvFlags);
+  cvFlagsRef.current = cvFlags;
+  const trackerRef = useRef<TemporalCornerTracker>(new TemporalCornerTracker());
   const [retakePageIndex, setRetakePageIndex] = useState<number | null>(null);
   const retakePageIdRef = useRef<string | null>(null);
 
@@ -294,9 +310,6 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const renderedDisplayCornersRef = useRef<Quad | null>(null);
   const quadOpacityRef = useRef<number>(0);
   const cornerDetectedRef = useRef<boolean>(false);
-  const missedFramesRef = useRef<number>(0);
-  const steadyStartRef = useRef<number | null>(null);
-  const lastAutoSnapRef = useRef<number>(0);
   const quadSvgGroupRef = useRef<SVGGElement | null>(null);
   const quadPolyRef = useRef<SVGPolygonElement | null>(null);
   const quadGlowRef = useRef<SVGPolygonElement | null>(null);
@@ -678,8 +691,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     renderedDisplayCornersRef.current = null;
     quadOpacityRef.current = 0;
     cornerDetectedRef.current = false;
-    missedFramesRef.current = 0;
-    steadyStartRef.current = null;
+    trackerRef.current.reset();
   }, []);
 
   const startCamera = useCallback(
@@ -697,8 +709,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       targetVideoCornersRef.current = null;
       smoothedCornersRef.current = null;
       cornerDetectedRef.current = false;
-      missedFramesRef.current = 0;
-      steadyStartRef.current = null;
+      trackerRef.current.reset();
       setCornerDetected(false);
       setSteadyProgress(0);
       if (streamRef.current) {
@@ -876,8 +887,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       targetVideoCornersRef.current = null;
       smoothedCornersRef.current = null;
       cornerDetectedRef.current = false;
-      missedFramesRef.current = 0;
-      steadyStartRef.current = null;
+      trackerRef.current.reset();
       setSteadyProgress(0);
     } catch {
       // Ignore unsupported zoom constraint
@@ -974,12 +984,18 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     };
   }, []);
 
+  const resolveDetectionMode = useCallback(
+    (m: ScanMode): ScanDetectionMode => (m === 'screen' || m === 'whiteboard' ? 'screen' : 'document'),
+    []
+  );
+
   const resolveFilterForMode = useCallback(
     (m: ScanMode): FilterPreset => {
       if (!autoWhiten) return 'original';
+      if (m === 'screen') return 'screen-enhance';
       if (m === 'plastic-sleeve') return 'anti-glare';
       if (m === 'book') return 'whiten';
-      if (m === 'receipt') return 'bw-bold';
+      if (m === 'receipt') return 'adaptive-threshold';
       if (m === 'id-card') return 'vivid-doc';
       if (m === 'whiteboard') return 'flat-clean';
       return preferences.defaultFilter === 'original' ? 'whiten' : preferences.defaultFilter;
@@ -987,9 +1003,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     [autoWhiten, preferences.defaultFilter]
   );
 
-  // Automatically turn off camera flash/torch in Plastic-Sleeve mode so mirror glare never blinds the sheet
+  // Automatically turn off camera flash/torch in Plastic-Sleeve & Screen mode so glare never blinds the capture
   useEffect(() => {
-    if (mode === 'plastic-sleeve' && torchOn && streamRef.current) {
+    if ((mode === 'plastic-sleeve' || mode === 'screen') && torchOn && streamRef.current) {
       const track = streamRef.current.getVideoTracks()[0];
       if (track) {
         track
@@ -997,7 +1013,11 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           .catch(() => {});
       }
       setTorchOn(false);
-      onNotify('Chế độ Bìa bóng: đã tự tắt đèn flash để tránh chói gương trên nilon.');
+      onNotify(
+        mode === 'screen'
+          ? 'Chế độ Màn hình: đã tự tắt flash để tránh lóa phản xạ trên màn chiếu/màn hình.'
+          : 'Chế độ Bìa bóng: đã tự tắt đèn flash để tránh chói gương trên nilon.'
+      );
     }
   }, [mode, torchOn, onNotify]);
 
@@ -1010,23 +1030,28 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     ) => {
       setIsProcessing(true);
       try {
+        const detMode = resolveDetectionMode(mode);
         let corners: Quad = FULL_FRAME_CORNERS;
         let wasAutoCropped = false;
 
         if (presetCorners) {
           corners = await refineDocumentCornersHighRes(dataUrl, presetCorners, {
             plasticSleeve: mode === 'plastic-sleeve',
+            detectionMode: detMode,
             maxSearchPct: 0.032,
           });
           wasAutoCropped = true;
         } else if (autoCornerCrop) {
           const detected = await detectDocumentCornersFromDataUrl(dataUrl, {
             plasticSleeve: mode === 'plastic-sleeve',
+            detectionMode: detMode,
+            flags: cvFlagsRef.current,
           });
           if (detected.detected) {
             corners = await refineDocumentCornersHighRes(dataUrl, detected.corners, {
               plasticSleeve: mode === 'plastic-sleeve',
-              maxSearchPct: 0.025,
+              detectionMode: detMode,
+              maxSearchPct: 0.028,
             });
             wasAutoCropped = true;
           }
@@ -1034,6 +1059,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
 
         const filter = resolveFilterForMode(mode);
         const defaultSharpness = 60;
+        const autoDenoise = cvFlagsRef.current.enableAutoDenoise;
         const processed = await processScanPage({
           originalDataUrl: dataUrl,
           corners,
@@ -1042,8 +1068,10 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           contrast: mode === 'receipt' ? 6 : 0,
           sharpness: defaultSharpness,
           rotation: 0,
-          autoTrimBorder: true,
+          autoTrimBorder: detMode !== 'screen',
           aspectPreset: 'auto',
+          detectionMode: detMode,
+          autoDenoise,
         });
 
         const newPage: ScanPage = {
@@ -1057,8 +1085,10 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           contrast: mode === 'receipt' ? 6 : 0,
           sharpness: defaultSharpness,
           rotation: 0,
-          autoTrimBorder: true,
+          autoTrimBorder: detMode !== 'screen',
           aspectPreset: 'auto',
+          detectionMode: detMode,
+          autoDenoise,
           width: processed.width,
           height: processed.height,
           label,
@@ -1080,7 +1110,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         setIsProcessing(false);
       }
     },
-    [autoCornerCrop, cropHistory, mode, resolveFilterForMode]
+    [autoCornerCrop, cropHistory, mode, resolveDetectionMode, resolveFilterForMode]
   );
 
   const openReviewStudioFromCamera = useCallback(
@@ -1232,6 +1262,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
 
     const captureAutoCrop = autoCornerCrop;
     const captureMode = mode;
+    const captureDetMode = resolveDetectionMode(captureMode);
+    const captureFlags = { ...cvFlagsRef.current };
     const shouldStopAfterSingle = !batchMode || isRetakingNow;
 
     // Run perspective warp & document whitening smoothly in background queue so shutter stays instant
@@ -1241,18 +1273,22 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         if (captureAutoCrop) {
           try {
             if (lockedCorners) {
-              // Post-Shutter High-Res Re-Refine (640px): eliminates 220px rounding drift & shutter hand-shake!
+              // Post-Shutter High-Res 2D RANSAC Re-Refine (640px): eliminates low-res rounding drift & shutter hand-shake!
               finalCorners = await refineDocumentCornersHighRes(dataUrl, lockedCorners, {
                 plasticSleeve: captureMode === 'plastic-sleeve',
+                detectionMode: captureDetMode,
               });
             } else {
               const detected = await detectDocumentCornersFromDataUrl(dataUrl, {
                 plasticSleeve: captureMode === 'plastic-sleeve',
+                detectionMode: captureDetMode,
+                flags: captureFlags,
               });
               if (detected.detected) {
                 finalCorners = await refineDocumentCornersHighRes(dataUrl, detected.corners, {
                   plasticSleeve: captureMode === 'plastic-sleeve',
-                  maxSearchPct: 0.025,
+                  detectionMode: captureDetMode,
+                  maxSearchPct: 0.028,
                 });
               }
             }
@@ -1285,6 +1321,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             rotation: 0,
             autoTrimBorder: true,
             aspectPreset: 'auto',
+            detectionMode: 'document',
             width: split.left.width,
             height: split.left.height,
             label: 'Sách — Trang trái',
@@ -1301,6 +1338,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             rotation: 0,
             autoTrimBorder: true,
             aspectPreset: 'auto',
+            detectionMode: 'document',
             width: split.right.width,
             height: split.right.height,
             label: 'Sách — Trang phải',
@@ -1323,8 +1361,10 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           contrast: captureMode === 'receipt' ? 6 : 0,
           sharpness: defaultSharpness,
           rotation: 0,
-          autoTrimBorder: true,
+          autoTrimBorder: captureDetMode !== 'screen',
           aspectPreset: 'auto',
+          detectionMode: captureDetMode,
+          autoDenoise: captureFlags.enableAutoDenoise,
         });
 
         latestCornersByIdRef.current.set(pageId, finalCorners);
@@ -1334,6 +1374,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                 ...p,
                 corners: finalCorners,
                 processedDataUrl: processed.dataUrl,
+                autoTrimBorder: captureDetMode !== 'screen',
+                detectionMode: captureDetMode,
+                autoDenoise: captureFlags.enableAutoDenoise,
                 width: processed.width,
                 height: processed.height,
               }
@@ -1347,6 +1390,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                     ...p,
                     corners: finalCorners,
                     processedDataUrl: processed.dataUrl,
+                    autoTrimBorder: captureDetMode !== 'screen',
+                    detectionMode: captureDetMode,
+                    autoDenoise: captureFlags.enableAutoDenoise,
                     width: processed.width,
                     height: processed.height,
                   }
@@ -1391,23 +1437,24 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     cropHistory,
     mode,
     onNotify,
+    resolveDetectionMode,
     resolveFilterForMode,
     stopCamera,
   ]);
 
-  // Decoupled fast CV corner detection (~100ms) + 60fps silky-smooth rAF SVG interpolation (zero jank/flicker)
+  // Decoupled Multi-Candidate CV detection (~15-18 Hz) + TemporalCornerTracker (6-gate auto-capture) + 60fps rAF SVG overlay
   useEffect(() => {
     if (!cameraOpen || !autoCornerCrop || quickReviewIndex !== null) {
+      trackerRef.current.reset();
       setCornerDetected(false);
       setSteadyProgress(0);
       setGlareWarning(false);
+      setAutoCaptureHint('');
       targetVideoCornersRef.current = null;
       smoothedCornersRef.current = null;
       renderedDisplayCornersRef.current = null;
       quadOpacityRef.current = 0;
       cornerDetectedRef.current = false;
-      missedFramesRef.current = 0;
-      steadyStartRef.current = null;
       if (quadSvgGroupRef.current) {
         quadSvgGroupRef.current.style.opacity = '0';
       }
@@ -1418,13 +1465,13 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       scratchCanvasRef.current = document.createElement('canvas');
     }
 
+    const detMode = resolveDetectionMode(mode);
+    trackerRef.current.reset();
+
     let cancelled = false;
     let cvTimer: number | null = null;
     let rafId = 0;
     let lastRafTime = performance.now();
-    // Hidden post-lock stabilization state (prevents edge jumping & micro-jitter once locked)
-    let lockFrames = 0;
-    let pendingJumpCorners: Quad | null = null;
 
     const runCvTick = () => {
       if (cancelled) return;
@@ -1433,159 +1480,60 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       const box = videoContainerRef.current;
 
       if (video && box && video.readyState >= 2 && video.videoWidth > 0) {
-        // High-precision 220px Center-Outward detection (resolves paper-on-paper creases & ignores plastic glare!)
+        const activeFlags = cvFlagsRef.current;
+        trackerRef.current.updateConfig({
+          enableTemporalTracking: activeFlags.enableTemporalTracking,
+          minBrightness: detMode === 'screen' ? 32 : 48,
+          minDocumentScore: activeFlags.enableTextRegionScoring ? 0.34 : 0.2,
+        });
+
         const lockedPrev =
           cornerDetectedRef.current && smoothedCornersRef.current
             ? smoothedCornersRef.current
             : undefined;
-        const res = detectDocumentCornersFromSource(video, scratchCanvasRef.current!, {
-          maxSide: 220,
-          prevCorners: lockedPrev,
-          plasticSleeve: mode === 'plastic-sleeve',
-        });
-        const isSharpNow = (res.sharpness ?? 20) >= 12;
+
+        const { result, frameRgba, frameW, frameH } = detectDocumentCornersWithFrame(
+          video,
+          scratchCanvasRef.current!,
+          {
+            maxSide: 240,
+            prevCorners: lockedPrev,
+            plasticSleeve: mode === 'plastic-sleeve',
+            detectionMode: detMode,
+            flags: activeFlags,
+          }
+        );
+
+        const isSharpNow = (result.sharpness ?? 20) >= 12;
         setFocusSharp(isSharpNow);
-        setGlareWarning((res.glareRatio ?? 0) > 0.14);
+        setGlareWarning((result.glareRatio ?? 0) > 0.16);
 
-        if (!res.detected) {
-          missedFramesRef.current += 1;
-          pendingJumpCorners = null;
-          // Steadier release hysteresis once firmly locked so brief autofocus pulses never drop lock
-          const releaseLimit = lockFrames >= 5 ? 5 : 3;
-          if (missedFramesRef.current >= releaseLimit) {
-            lockFrames = 0;
-            targetVideoCornersRef.current = null;
-            smoothedCornersRef.current = null;
-            cornerDetectedRef.current = false;
-            setCornerDetected(false);
-            setSteadyProgress(0);
-            steadyStartRef.current = null;
-          }
-        } else {
-          missedFramesRef.current = 0;
-          const prev = smoothedCornersRef.current;
-          let nextCorners: Quad;
-          let movement = 0;
+        const evalRes = trackerRef.current.update(result, {
+          autoCaptureEnabled: autoShutter,
+          nowMs: Date.now(),
+          frameRgba,
+          frameW,
+          frameH,
+        });
 
-          if (prev) {
-            const cornerDists = res.corners.map((pt, i) =>
-              Math.hypot(pt.x - prev[i].x, pt.y - prev[i].y)
-            );
-            movement = cornerDists.reduce((a, b) => a + b, 0) / 4;
-            const maxJump = Math.max(...cornerDists);
-            const isFirmlyLocked = lockFrames >= 3;
+        smoothedCornersRef.current = evalRes.smoothedCorners;
+        targetVideoCornersRef.current = evalRes.smoothedCorners;
+        if (evalRes.locked !== cornerDetectedRef.current) {
+          cornerDetectedRef.current = evalRes.locked;
+          setCornerDetected(evalRes.locked);
+        }
+        setSteadyProgress(evalRes.progress);
+        setAutoCaptureHint(evalRes.hintVi);
 
-            // 1) Two-frame outlier jump rejection when firmly locked:
-            // A sudden single-frame jump onto a stray background edge is ignored unless the next
-            // consecutive frame confirms the same new document position!
-            const isAbruptJump = isFirmlyLocked && (maxJump > 0.11 || movement > 0.075);
-            if (isAbruptJump) {
-              const agreesWithPending =
-                pendingJumpCorners !== null &&
-                res.corners.reduce(
-                  (acc, pt, i) =>
-                    acc +
-                    Math.hypot(
-                      pt.x - pendingJumpCorners![i].x,
-                      pt.y - pendingJumpCorners![i].y
-                    ),
-                  0
-                ) /
-                  4 <
-                  0.065;
-
-              if (!agreesWithPending) {
-                pendingJumpCorners = res.corners;
-                // Hold the locked quad rock-steady while verifying the jump on the next tick
-                nextCorners = prev;
-                movement = 0;
-              } else {
-                // Confirmed deliberate camera move to a new position -> transition smoothly
-                pendingJumpCorners = null;
-                lockFrames = 1;
-                nextCorners = res.corners.map((pt, i) => ({
-                  x: prev[i].x + (pt.x - prev[i].x) * 0.62,
-                  y: prev[i].y + (pt.y - prev[i].y) * 0.62,
-                })) as Quad;
-              }
-            } else {
-              pendingJumpCorners = null;
-              lockFrames = Math.min(60, lockFrames + 1);
-
-              // Count how many corners are calm so a single-corner noise spike cannot pull the quad
-              const calmCorners = cornerDists.filter((d) => d < 0.016).length;
-
-              // 2) Per-corner sub-pixel deadband + adaptive locked smoothing:
-              // Eliminates pixel-quantization shimmer completely while tracking real hand pans fluidly
-              nextCorners = res.corners.map((pt, i) => {
-                const d = cornerDists[i];
-                let alpha: number;
-                if (isFirmlyLocked && calmCorners >= 3 && d > 0.065) {
-                  // Single-corner outlier spike while other 3 corners are locked -> damp hard
-                  alpha = 0.09;
-                } else if (d < 0.0045) {
-                  // Sub-pixel tremor deadband -> essentially frozen
-                  alpha = 0.02;
-                } else if (d < 0.0105) {
-                  // 1px quantization jitter zone -> very calm lock
-                  alpha = isFirmlyLocked ? 0.09 : 0.2;
-                } else if (d < 0.028) {
-                  // Slow gentle hand drift -> smooth stable tracking
-                  alpha = isFirmlyLocked ? 0.26 : 0.42;
-                } else if (d < 0.06) {
-                  // Clear intentional motion -> responsive follow
-                  alpha = 0.48;
-                } else {
-                  alpha = 0.68;
-                }
-                return {
-                  x: prev[i].x + (pt.x - prev[i].x) * alpha,
-                  y: prev[i].y + (pt.y - prev[i].y) * alpha,
-                };
-              }) as Quad;
-            }
-          } else {
-            lockFrames = 1;
-            pendingJumpCorners = null;
-            nextCorners = res.corners;
-          }
-
-          smoothedCornersRef.current = nextCorners;
-          targetVideoCornersRef.current = nextCorners;
-          if (!cornerDetectedRef.current) {
-            cornerDetectedRef.current = true;
-            setCornerDetected(true);
-          }
-
-          // Auto-capture countdown when BOTH steady AND optically sharp
-          if (autoShutter) {
-            const now = Date.now();
-            if (movement < 0.022 && isSharpNow && now - lastAutoSnapRef.current > 2000) {
-              if (!steadyStartRef.current) steadyStartRef.current = now;
-              const elapsed = now - steadyStartRef.current;
-              const pct = Math.min(100, Math.round((elapsed / 850) * 100));
-              setSteadyProgress(pct);
-              if (elapsed >= 850) {
-                lastAutoSnapRef.current = now;
-                steadyStartRef.current = null;
-                setSteadyProgress(0);
-                handleCaptureFrame();
-              }
-            } else {
-              steadyStartRef.current = null;
-              setSteadyProgress(0);
-            }
-          } else {
-            steadyStartRef.current = null;
-            setSteadyProgress(0);
-          }
+        if (evalRes.shouldCapture) {
+          handleCaptureFrame();
         }
       }
 
       if (!cancelled) {
         const elapsed = performance.now() - tickStart;
-        // Adaptive ~18 Hz cadence that never starves UI rendering on mid-range mobile CPUs
-        cvTimer = window.setTimeout(runCvTick, Math.max(24, Math.round(55 - elapsed)));
+        // Adaptive cadence (~14-18 Hz) that never starves UI/camera preview on mobile CPUs
+        cvTimer = window.setTimeout(runCvTick, Math.max(28, Math.round(62 - elapsed)));
       }
     };
 
@@ -1627,7 +1575,6 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
               (sum, pt, i) => sum + Math.hypot(pt.x - curr[i].x, pt.y - curr[i].y),
               0
             ) / 4;
-          // Calm rock-steady lock on micro-deltas, fluid tracking on deliberate motion
           const speed = avgDist < 0.006 ? 8 : avgDist < 0.03 ? 18 : 30;
           const t = 1 - Math.exp(-dt * speed);
           nextDisplay = displayTarget.map((pt, i) => ({
@@ -1676,7 +1623,15 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       if (cvTimer !== null) window.clearTimeout(cvTimer);
       cancelAnimationFrame(rafId);
     };
-  }, [autoCornerCrop, autoShutter, cameraOpen, handleCaptureFrame, quickReviewIndex]);
+  }, [
+    autoCornerCrop,
+    autoShutter,
+    cameraOpen,
+    handleCaptureFrame,
+    mode,
+    quickReviewIndex,
+    resolveDetectionMode,
+  ]);
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setImportPickerOpen(false);
@@ -1858,6 +1813,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         eraseStrokes: updated.eraseStrokes,
         autoTrimBorder: updated.autoTrimBorder ?? true,
         aspectPreset: updated.aspectPreset ?? 'auto',
+        detectionMode: updated.detectionMode ?? resolveDetectionMode(mode),
+        autoDenoise: updated.autoDenoise ?? cvFlagsRef.current.enableAutoDenoise,
       });
       updated.processedDataUrl = processed.dataUrl;
       updated.width = processed.width;
@@ -1891,6 +1848,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           eraseStrokes: p.eraseStrokes,
           autoTrimBorder: p.autoTrimBorder ?? true,
           aspectPreset: p.aspectPreset ?? 'auto',
+          detectionMode: p.detectionMode ?? resolveDetectionMode(mode),
+          autoDenoise: p.autoDenoise ?? cvFlagsRef.current.enableAutoDenoise,
         });
         updatedAll.push({
           ...p,
@@ -2070,16 +2029,24 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     setIsProcessing(true);
     try {
       const plastic = mode === 'plastic-sleeve' || activePage.filter === 'anti-glare';
+      const detMode = activePage.detectionMode ?? resolveDetectionMode(mode);
       const det = await detectDocumentCornersFromDataUrl(activePage.originalDataUrl, {
         plasticSleeve: plastic,
+        detectionMode: detMode,
+        flags: cvFlagsRef.current,
       });
       if (det.detected) {
         const refined = await refineDocumentCornersHighRes(activePage.originalDataUrl, det.corners, {
           plasticSleeve: plastic,
+          detectionMode: detMode,
           maxSearchPct: 0.028,
         });
         cropHistory.set(refined);
-        onNotify('Đã tự động khóa sát 4 mép giấy (tinh chỉnh HD)!');
+        onNotify(
+          detMode === 'screen'
+            ? 'Đã tự động khóa sát 4 góc màn hình (tinh chỉnh HD)!'
+            : 'Đã tự động khóa sát 4 mép giấy (tinh chỉnh HD)!'
+        );
       } else {
         cropHistory.set(DEFAULT_CORNERS.map((c) => ({ ...c })) as Quad);
         onNotify('Trang giấy khó tách nền — bạn kéo nhẹ 4 góc hoặc 4 cạnh xanh để căn chỉnh nhé.');
@@ -2784,19 +2751,22 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
               <div className="pointer-events-none absolute inset-0 bg-white/75 transition-opacity duration-150" />
             )}
 
-            {/* Quiet Contextual Hint (Retake, CCCD side, Smart Quality Guard glare/blur, Plastic Sleeve, Book, or auto-shutter) */}
+            {/* Quiet Contextual Hint (Retake, CCCD side, Smart 6-Gate Quality Guard, Screen Mode, Plastic Sleeve, Book, or auto-shutter) */}
             {(retakePageIndex !== null ||
               mode === 'id-card' ||
+              mode === 'screen' ||
               mode === 'plastic-sleeve' ||
               mode === 'book' ||
               glareWarning ||
               (autoCornerCrop && cornerDetected && !focusSharp) ||
-              (autoShutter && steadyProgress > 0)) && (
+              (autoShutter && (steadyProgress > 0 || Boolean(autoCaptureHint)))) && (
               <div className="pointer-events-none absolute top-[max(4.25rem,calc(env(safe-area-inset-top)+3.5rem))] inset-x-0 flex justify-center px-4 z-10">
                 <div
                   className={`rounded-full backdrop-blur-md px-3.5 py-1.5 text-[11px] font-semibold text-center whitespace-nowrap max-w-[92vw] truncate ${
                     retakePageIndex !== null
                       ? 'bg-[#2F855A]/90 text-white border border-[#4ADE80]/50'
+                      : autoShutter && steadyProgress > 0
+                      ? 'bg-[#2F855A]/90 text-white border border-[#4ADE80]/60'
                       : glareWarning && mode === 'plastic-sleeve'
                       ? 'bg-amber-600/85 text-white border border-amber-300/40'
                       : autoCornerCrop && cornerDetected && !focusSharp
@@ -2812,10 +2782,14 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       : 'Đưa MẶT SAU CCCD vào giữa khung'
                     : autoShutter && steadyProgress > 0
                     ? `Giữ yên để tự chụp (${steadyProgress}%)`
+                    : autoShutter && autoCaptureHint
+                    ? autoCaptureHint
                     : glareWarning && mode === 'plastic-sleeve'
                     ? 'Cảnh báo lóa đèn lớn — nghiêng nhẹ máy 10–15°'
                     : autoCornerCrop && cornerDetected && !focusSharp
                     ? 'Ảnh đang mờ — giữ chắc tay hoặc chạm lấy nét'
+                    : mode === 'screen'
+                    ? 'Chế độ Màn hình · Bắt 4 góc máy chiếu/slide & nắn phẳng phối cảnh'
                     : mode === 'plastic-sleeve'
                     ? 'Bìa bóng · Tự tắt flash, nghiêng nhẹ máy 10° để giảm chói đèn'
                     : glareWarning
@@ -2888,51 +2862,89 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           <div className="relative z-20 bg-[#181A19] border-t border-white/10">
             {/* Expandable Compact More Options Drawer inside Camera */}
             {cameraMoreOpen && (
-              <div className="px-4 py-3 border-b border-white/10 bg-[#1E2220] flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setAutoWhiten((v) => !v)}
-                    className={`min-h-[38px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
-                      autoWhiten
-                        ? 'bg-[#2F855A] text-white'
-                        : 'bg-white/10 text-white/75 hover:bg-white/15'
-                    }`}
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Tự làm trắng: {autoWhiten ? 'Bật' : 'Tắt'}</span>
-                  </button>
+              <div className="px-4 py-3 border-b border-white/10 bg-[#1E2220] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setAutoWhiten((v) => !v)}
+                      className={`min-h-[38px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
+                        autoWhiten
+                          ? 'bg-[#2F855A] text-white'
+                          : 'bg-white/10 text-white/75 hover:bg-white/15'
+                      }`}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Tự làm trắng: {autoWhiten ? 'Bật' : 'Tắt'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowGrid((g) => !g)}
+                      className={`min-h-[38px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
+                        showGrid
+                          ? 'bg-[#2F855A] text-white'
+                          : 'bg-white/10 text-white/75 hover:bg-white/15'
+                      }`}
+                    >
+                      <Grid className="w-3.5 h-3.5" />
+                      <span>Lưới 3×3: {showGrid ? 'Bật' : 'Tắt'}</span>
+                    </button>
+
+                    <label
+                      htmlFor={nativeCameraInputId}
+                      className="cursor-pointer min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-[#2ED3A3]" />
+                      <span>Camera gốc HD</span>
+                    </label>
+                  </div>
 
                   <button
                     type="button"
-                    onClick={() => setShowGrid((g) => !g)}
-                    className={`min-h-[38px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors ${
-                      showGrid
-                        ? 'bg-[#2F855A] text-white'
-                        : 'bg-white/10 text-white/75 hover:bg-white/15'
-                    }`}
+                    onClick={() => setCameraMoreOpen(false)}
+                    aria-label="Đóng tùy chọn"
+                    className="min-h-[36px] min-w-[36px] rounded-xl bg-white/10 text-white/80 hover:text-white flex items-center justify-center"
                   >
-                    <Grid className="w-3.5 h-3.5" />
-                    <span>Lưới 3×3: {showGrid ? 'Bật' : 'Tắt'}</span>
+                    <X className="w-4 h-4" />
                   </button>
-
-                  <label
-                    htmlFor={nativeCameraInputId}
-                    className="cursor-pointer min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <Camera className="w-3.5 h-3.5 text-[#2ED3A3]" />
-                    <span>Camera gốc HD</span>
-                  </label>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setCameraMoreOpen(false)}
-                  aria-label="Đóng tùy chọn"
-                  className="min-h-[36px] min-w-[36px] rounded-xl bg-white/10 text-white/80 hover:text-white flex items-center justify-center"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                {/* Toggleable CV Pipeline Modules (for side-by-side comparison & tuning) */}
+                <div className="pt-2 border-t border-white/10 flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-white/50 mr-1">
+                    Thuật toán CV:
+                  </span>
+                  {(
+                    [
+                      ['enableContourDetector', 'Contour DP'],
+                      ['enableLineDetector', 'Hough Line'],
+                      ['enableAnchorEdgeDetector', 'Mép giấy'],
+                      ['enableTextRegionScoring', 'Nhận vùng chữ'],
+                      ['enableSubpixelCornerRefinement', 'Khóa góc 2D'],
+                      ['enableTemporalTracking', 'Chống rung khung'],
+                      ['enableAutoDenoise', 'Khử nhiễu tự động'],
+                    ] as const
+                  ).map(([flagKey, label]) => {
+                    const active = cvFlags[flagKey];
+                    return (
+                      <button
+                        key={flagKey}
+                        type="button"
+                        onClick={() =>
+                          setCvFlags((prev) => ({ ...prev, [flagKey]: !prev[flagKey] }))
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors ${
+                          active
+                            ? 'bg-[#2ED3A3]/20 text-[#6EE7C8] border border-[#2ED3A3]/45'
+                            : 'bg-white/5 text-white/55 border border-white/10 hover:text-white/80'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
 

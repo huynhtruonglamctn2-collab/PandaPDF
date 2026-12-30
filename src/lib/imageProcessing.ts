@@ -5,6 +5,22 @@ import {
   ScanAspectPreset,
   ScanEraseStroke,
 } from '../types';
+import {
+  DEFAULT_SCANNER_FLAGS,
+  FrameQualityMetrics,
+  ScanDetectionMode,
+  ScannerDetectionResult,
+  ScannerPipelineFlags,
+  TemporalCornerTracker,
+  applyEdgePreservingDenoise,
+  applyProCvFilterRgba,
+  detectDocumentInRgba,
+  refineQuadCornersInRgba,
+  warpPerspectiveRgba,
+} from './scanner';
+
+export { DEFAULT_SCANNER_FLAGS, TemporalCornerTracker };
+export type { FrameQualityMetrics, ScanDetectionMode, ScannerDetectionResult, ScannerPipelineFlags };
 
 export const DEFAULT_INK_LAYER: InkLayerOptions = {
   keepBlue: true,
@@ -26,6 +42,11 @@ export interface CornerDetectionResult {
   confidence: number; // 0..1
   sharpness?: number; // Center Laplacian variance computed inline with zero extra GPU readback
   glareRatio?: number; // Fraction (0..1) of blown-out specular glare pixels in center region
+  documentScore?: number; // Semantic document/screen likelihood (0..1)
+  detectionMode?: ScanDetectionMode;
+  winnerSource?: 'contour' | 'line-hough' | 'anchor-edge' | 'region-grow';
+  quality?: FrameQualityMetrics;
+  processingMs?: number;
 }
 
 export function loadImageFromUrl(src: string): Promise<HTMLImageElement> {
@@ -159,201 +180,8 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-function quadArea(pts: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]): number {
-  let area = 0;
-  for (let i = 0; i < 4; i++) {
-    const j = (i + 1) % 4;
-    area += pts[i].x * pts[j].y - pts[j].x * pts[i].y;
-  }
-  return Math.abs(area) * 0.5;
-}
-
-function isConvexQuad(pts: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]): boolean {
-  let sign = 0;
-  for (let i = 0; i < 4; i++) {
-    const p0 = pts[i];
-    const p1 = pts[(i + 1) % 4];
-    const p2 = pts[(i + 2) % 4];
-    const cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x);
-    if (Math.abs(cross) < 1e-5) return false;
-    const s = cross > 0 ? 1 : -1;
-    if (sign === 0) sign = s;
-    else if (sign !== s) return false;
-  }
-  return true;
-}
-
-/**
- * Checks that all 4 interior angles of a candidate document quad are reasonable (52°..128°),
- * rejecting degenerate wedges and skewed triangles.
- */
-function hasValidQuadAngles(pts: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]): boolean {
-  for (let i = 0; i < 4; i++) {
-    const prev = pts[(i + 3) % 4];
-    const curr = pts[i];
-    const next = pts[(i + 1) % 4];
-    const v1x = prev.x - curr.x;
-    const v1y = prev.y - curr.y;
-    const v2x = next.x - curr.x;
-    const v2y = next.y - curr.y;
-    const len1 = Math.hypot(v1x, v1y);
-    const len2 = Math.hypot(v2x, v2y);
-    if (len1 < 0.16 || len2 < 0.16) return false;
-    const cosAngle = (v1x * v2x + v1y * v2y) / (len1 * len2);
-    // cos(52°) ≈ 0.615, cos(128°) ≈ -0.615
-    if (Math.abs(cosAngle) > 0.64) return false;
-  }
-  return true;
-}
-
-function orderCornersTLTRBRBL(
-  pts: CornerPoint[]
-): [CornerPoint, CornerPoint, CornerPoint, CornerPoint] {
-  const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
-  const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
-  // Sort clockwise around centroid
-  const sorted = [...pts].sort(
-    (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
-  );
-  // Rotate array so top-left (minimum x + y) is index 0
-  let tlIdx = 0;
-  let bestSum = Infinity;
-  for (let i = 0; i < 4; i++) {
-    const s = sorted[i].x + sorted[i].y;
-    if (s < bestSum) {
-      bestSum = s;
-      tlIdx = i;
-    }
-  }
-  return [
-    sorted[tlIdx],
-    sorted[(tlIdx + 1) % 4],
-    sorted[(tlIdx + 2) % 4],
-    sorted[(tlIdx + 3) % 4],
-  ];
-}
-
-/**
- * Separable Grayscale Morphological Closing (Dilate -> Erode).
- * Erases narrow dark printed text, ink lines, and thin table borders (1..4px) on paper
- * while keeping outer sheet boundaries (and large dark cards) at their exact pixel position.
- */
-function morphCloseGray(src: Uint8Array, w: number, h: number, radius = 2): Uint8Array {
-  const n = w * h;
-  const tmp = new Uint8Array(n);
-  const dil = new Uint8Array(n);
-  const out = new Uint8Array(n);
-
-  // Horizontal max
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const x0 = x > radius ? x - radius : 0;
-      const x1 = x + radius < w ? x + radius : w - 1;
-      let mx = 0;
-      for (let k = x0; k <= x1; k++) {
-        const v = src[row + k];
-        if (v > mx) mx = v;
-      }
-      tmp[row + x] = mx;
-    }
-  }
-  // Vertical max
-  for (let y = 0; y < h; y++) {
-    const y0 = y > radius ? y - radius : 0;
-    const y1 = y + radius < h ? y + radius : h - 1;
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      let mx = 0;
-      for (let k = y0; k <= y1; k++) {
-        const v = tmp[k * w + x];
-        if (v > mx) mx = v;
-      }
-      dil[row + x] = mx;
-    }
-  }
-  // Horizontal min
-  for (let y = 0; y < h; y++) {
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      const x0 = x > radius ? x - radius : 0;
-      const x1 = x + radius < w ? x + radius : w - 1;
-      let mn = 255;
-      for (let k = x0; k <= x1; k++) {
-        const v = dil[row + k];
-        if (v < mn) mn = v;
-      }
-      tmp[row + x] = mn;
-    }
-  }
-  // Vertical min
-  for (let y = 0; y < h; y++) {
-    const y0 = y > radius ? y - radius : 0;
-    const y1 = y + radius < h ? y + radius : h - 1;
-    const row = y * w;
-    for (let x = 0; x < w; x++) {
-      let mn = 255;
-      for (let k = y0; k <= y1; k++) {
-        const v = tmp[k * w + x];
-        if (v < mn) mn = v;
-      }
-      out[row + x] = mn;
-    }
-  }
-
-  return out;
-}
-
-/**
- * Checks if a normalized point lies strictly inside a convex quad and returns
- * its minimum normalized distance to any of the 4 sides (-1 if outside).
- */
-function pointInQuadMargin(
-  pt: CornerPoint,
-  quad: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]
-): number {
-  let sign = 0;
-  let minEdgeDist = Infinity;
-
-  for (let i = 0; i < 4; i++) {
-    const a = quad[i];
-    const b = quad[(i + 1) % 4];
-    const ex = b.x - a.x;
-    const ey = b.y - a.y;
-    const cross = ex * (pt.y - a.y) - ey * (pt.x - a.x);
-    if (Math.abs(cross) < 1e-6) return -1;
-    const s = cross > 0 ? 1 : -1;
-    if (sign === 0) sign = s;
-    else if (sign !== s) return -1;
-
-    const len = Math.hypot(ex, ey);
-    if (len > 1e-6) {
-      const d = Math.abs(cross) / len;
-      if (d < minEdgeDist) minEdgeDist = d;
-    }
-  }
-
-  return Number.isFinite(minEdgeDist) ? minEdgeDist : -1;
-}
-
-interface OrientedLine {
-  nx: number;
-  ny: number;
-  rho: number;
-  d: number;
-  score: number;
-  surfaceStep: number;
-  tilt: number;
-}
-
-function intersectOrientedLines(l1: OrientedLine, l2: OrientedLine): { x: number; y: number } | null {
-  const det = l1.nx * l2.ny - l1.ny * l2.nx;
-  if (Math.abs(det) < 0.28) return null; // near-parallel lines (< ~16° apart)
-  return {
-    x: (l1.rho * l2.ny - l2.rho * l1.ny) / det,
-    y: (l1.nx * l2.rho - l2.nx * l1.rho) / det,
-  };
-}
+// Geometry, morphological closing, feature extraction, multi-candidate detection,
+// and Hartley-normalized homography live in dedicated modules under ./scanner/
 
 /**
  * Estimates optical focus sharpness of a live video frame or image using
@@ -418,15 +246,11 @@ export function estimateFrameSharpness(
 }
 
 /**
- * Ultra-Fast Center-Outward Document Boundary & 4-Corner Detector (~3–6ms):
- * 1) Single-read luma + chromaticity + inline center sharpness (zero redundant GPU readbacks)
- * 2) Grayscale Morphological Closing erases printed text, table grids, and digit columns
- * 3) Saturated, non-maxMag-poisoned gradients (dark keyboards/clutter can't drown out paper edges)
- * 4) Coupled Center-Outward Coarse-to-Fine Projection + Perspective Tilt Fan with Corner-Cap Continuity
- * 5) Proportional First-Enclosure ranking (locks onto the top centered sheet even on white paper piles)
- * 6) Fast Center-Seeded Region-Grow backup for extreme perspective / heavily rotated sheets
+ * Multi-Candidate Document & Screen Detector delegating to modular `./scanner/documentDetector.ts`.
+ * Returns both the full detection result AND the downscaled RGBA frame buffer so the caller
+ * (TemporalCornerTracker) can compute inter-frame motion MAD with zero extra GPU readback!
  */
-export function detectDocumentCornersFromSource(
+export function detectDocumentCornersWithFrame(
   source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   scratchCanvas?: HTMLCanvasElement,
   options?: {
@@ -434,8 +258,15 @@ export function detectDocumentCornersFromSource(
     seedPoint?: CornerPoint;
     prevCorners?: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
     plasticSleeve?: boolean;
+    detectionMode?: ScanDetectionMode;
+    flags?: Partial<ScannerPipelineFlags>;
   }
-): CornerDetectionResult {
+): {
+  result: ScannerDetectionResult;
+  frameRgba?: Uint8ClampedArray;
+  frameW: number;
+  frameH: number;
+} {
   const rawW =
     source instanceof HTMLVideoElement
       ? source.videoWidth
@@ -449,1588 +280,141 @@ export function detectDocumentCornersFromSource(
       ? source.naturalHeight || source.height
       : source.height;
 
+  const detectionMode: ScanDetectionMode = options?.detectionMode ?? "document";
   if (rawW < 40 || rawH < 40) {
-    return { corners: DEFAULT_CORNERS, detected: false, confidence: 0, sharpness: 0 };
+    return {
+      result: {
+        corners: DEFAULT_CORNERS,
+        detected: false,
+        confidence: 0,
+        documentScore: 0,
+        detectionMode,
+        quality: {
+          sharpness: 0,
+          glareRatio: 0,
+          meanBrightness: 0,
+          motionScore: 0,
+          occlusionRatio: 1,
+          noiseLevel: 0,
+        },
+        processingMs: 0,
+        sharpness: 0,
+        glareRatio: 0,
+      },
+      frameW: 0,
+      frameH: 0,
+    };
   }
 
-  const maxSide = options?.maxSide ?? 280;
-  const plasticSleeve = Boolean(options?.plasticSleeve);
+  const maxSide = options?.maxSide ?? 260;
   const scale = Math.min(1, maxSide / Math.max(rawW, rawH));
   const w = Math.max(60, Math.round(rawW * scale));
   const h = Math.max(60, Math.round(rawH * scale));
 
-  const seed: CornerPoint = options?.seedPoint ?? { x: 0.5, y: 0.5 };
-  const prevCorners = options?.prevCorners;
-  const seedX = Math.max(4, Math.min(w - 5, Math.round(seed.x * w)));
-  const seedY = Math.max(4, Math.min(h - 5, Math.round(seed.y * h)));
-
-  const canvas = scratchCanvas || document.createElement('canvas');
+  const canvas = scratchCanvas || document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return { corners: DEFAULT_CORNERS, detected: false, confidence: 0, sharpness: 0 };
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) {
+    return {
+      result: {
+        corners: DEFAULT_CORNERS,
+        detected: false,
+        confidence: 0,
+        documentScore: 0,
+        detectionMode,
+        quality: {
+          sharpness: 0,
+          glareRatio: 0,
+          meanBrightness: 0,
+          motionScore: 0,
+          occlusionRatio: 1,
+          noiseLevel: 0,
+        },
+        processingMs: 0,
+        sharpness: 0,
+        glareRatio: 0,
+      },
+      frameW: 0,
+      frameH: 0,
+    };
+  }
 
   ctx.drawImage(source, 0, 0, w, h);
   const { data } = ctx.getImageData(0, 0, w, h);
-  const n = w * h;
+  const result = detectDocumentInRgba(data, w, h, {
+    detectionMode,
+    seedPoint: options?.seedPoint,
+    prevCorners: options?.prevCorners,
+    plasticSleeve: options?.plasticSleeve,
+    flags: options?.flags,
+  });
 
-  // Stage 1: Single-pass luma + R-B chromaticity extraction
-  const luma = new Uint8Array(n);
-  const chroma = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const p = i * 4;
-    const r = data[p];
-    const g = data[p + 1];
-    const b = data[p + 2];
-    luma[i] = (r * 77 + g * 150 + b * 29) >> 8;
-    const cb = 128 + ((r - b) >> 1);
-    chroma[i] = cb < 0 ? 0 : cb > 255 ? 255 : cb;
+  return { result, frameRgba: data, frameW: w, frameH: h };
+}
+
+/**
+ * Backward-compatible document & screen 4-corner detector for live video/image/canvas sources.
+ */
+export function detectDocumentCornersFromSource(
+  source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
+  scratchCanvas?: HTMLCanvasElement,
+  options?: {
+    maxSide?: number;
+    seedPoint?: CornerPoint;
+    prevCorners?: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
+    plasticSleeve?: boolean;
+    detectionMode?: ScanDetectionMode;
+    flags?: Partial<ScannerPipelineFlags>;
   }
-
-  // Inline center Laplacian variance sharpness + specular glare ratio (~0.06ms, zero extra GPU readback!)
-  let lapSum = 0;
-  let lapSq = 0;
-  let lapCnt = 0;
-  let glareCnt = 0;
-  const sy0 = Math.max(1, Math.round(h * 0.25));
-  const sy1 = Math.min(h - 2, Math.round(h * 0.75));
-  const sx0 = Math.max(1, Math.round(w * 0.25));
-  const sx1 = Math.min(w - 2, Math.round(w * 0.75));
-  for (let y = sy0; y <= sy1; y++) {
-    const row = y * w;
-    for (let x = sx0; x <= sx1; x++) {
-      const idx = row + x;
-      const centerL = luma[idx];
-      if (centerL >= 246) glareCnt++;
-      const lap =
-        luma[idx - w] + luma[idx + w] + luma[idx - 1] + luma[idx + 1] - (centerL << 2);
-      lapSum += lap;
-      lapSq += lap * lap;
-      lapCnt++;
-    }
-  }
-  const sharpness =
-    lapCnt > 0 ? lapSq / lapCnt - (lapSum / lapCnt) * (lapSum / lapCnt) : 0;
-  const glareRatio = lapCnt > 0 ? glareCnt / lapCnt : 0;
-
-  // Stage 1B: Light 3x3 Gaussian denoise + Sobel directional gradient map BEFORE morphological closing.
-  // Preserves razor-thin 1-3px paper-on-paper contact shadows & sheet bevels that closing erases!
-  const smL = new Float32Array(n);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const i = row + x;
-      smL[i] =
-        (luma[i - w - 1] +
-          luma[i - w] * 2 +
-          luma[i - w + 1] +
-          luma[i - 1] * 2 +
-          luma[i] * 4 +
-          luma[i + 1] * 2 +
-          luma[i + w - 1] +
-          luma[i + w] * 2 +
-          luma[i + w + 1]) *
-        0.0625;
-    }
-  }
-  const gradX = new Float32Array(n);
-  const gradY = new Float32Array(n);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const i = row + x;
-      const gx =
-        (smL[i - w + 1] + smL[i + 1] * 2 + smL[i + w + 1] - (smL[i - w - 1] + smL[i - 1] * 2 + smL[i + w - 1])) *
-        0.25;
-      const gy =
-        (smL[i + w - 1] + smL[i + w] * 2 + smL[i + w + 1] - (smL[i - w - 1] + smL[i - w] * 2 + smL[i - w + 1])) *
-        0.25;
-      gradX[i] = gx;
-      gradY[i] = gy;
-    }
-  }
-
-  // Stage 2: Text-Free Paper Background via Grayscale Morphological Closing
-  // Erases printed text, table grids, and digit columns while preserving sheet surface steps.
-  const closeRad = Math.max(3, Math.min(5, Math.round(Math.min(w, h) / 36)));
-  const bgL = morphCloseGray(luma, w, h, closeRad);
-  const bgC = morphCloseGray(chroma, w, h, Math.max(2, closeRad - 1));
-
-  // Sample target sheet surface tone at camera center
-  let baseLSum = 0;
-  let baseCSum = 0;
-  let baseCnt = 0;
-  const patchR = Math.max(5, Math.round(Math.min(w, h) * 0.06));
-  const py0 = Math.max(2, seedY - patchR);
-  const py1 = Math.min(h - 3, seedY + patchR);
-  const px0 = Math.max(2, seedX - patchR);
-  const px1 = Math.min(w - 3, seedX + patchR);
-  for (let y = py0; y <= py1; y += 2) {
-    const row = y * w;
-    for (let x = px0; x <= px1; x += 2) {
-      const idx = row + x;
-      baseLSum += bgL[idx];
-      baseCSum += bgC[idx];
-      baseCnt++;
-    }
-  }
-  const baseL = baseCnt > 0 ? baseLSum / baseCnt : 200;
-  const baseC = baseCnt > 0 ? baseCSum / baseCnt : 128;
-
-  // Stage 2B: Fast Center-Seeded Paper Envelope BFS (~0.25ms) with Paper-on-Paper Crease Barrier
-  // Isolates the TOP sheet connected to center while stopping at both dark desk drops AND
-  // thin directional paper-on-paper shadow creases (prevents flooding onto underlying white sheets!).
-  const paperMask = new Uint8Array(n);
-  const bfsQueue = new Int32Array(n);
-  let bfsHead = 0;
-  let bfsTail = 0;
-  const seedIdx = seedY * w + seedX;
-  paperMask[seedIdx] = 1;
-  bfsQueue[bfsTail++] = seedIdx;
-  while (bfsHead < bfsTail) {
-    const cur = bfsQueue[bfsHead++];
-    const cx = cur % w;
-    const cy = (cur / w) | 0;
-    const curL = bgL[cur];
-    const tryGrowMask = (ni: number, isHoriz: boolean) => {
-      if (paperMask[ni]) return;
-      if (Math.abs(bgL[ni] - curL) > 7) return;
-      if (Math.abs(bgL[ni] - baseL) + Math.abs(bgC[ni] - baseC) * 1.25 > 44) return;
-      // Paper-on-paper crease barrier: stop flooding across a clean directional edge shadow
-      const gPerp = isHoriz ? Math.abs(gradX[ni]) : Math.abs(gradY[ni]);
-      const gTang = isHoriz ? Math.abs(gradY[ni]) : Math.abs(gradX[ni]);
-      if (gPerp >= 6.5 && gPerp > gTang * 1.65 && smL[ni] < curL - 4.0) return;
-      paperMask[ni] = 1;
-      bfsQueue[bfsTail++] = ni;
-    };
-    if (cx > 1) tryGrowMask(cur - 1, true);
-    if (cx < w - 2) tryGrowMask(cur + 1, true);
-    if (cy > 1) tryGrowMask(cur - w, false);
-    if (cy < h - 2) tryGrowMask(cur + w, false);
-  }
-  const useMask = bfsTail >= n * 0.04;
-  const halfPi = Math.PI * 0.5;
-
-  // Reusable zero-GC line evaluation buffers
-  interface ScoredSideLine extends OrientedLine {
-    signedStep: number;
-    inPaperRatio: number;
-    creaseSupport: number; // 0..1 continuous low-clutter paper-on-paper edge/shadow strength
-  }
-  const STEPS = 29;
-  const rawInArr = new Float32Array(STEPS);
-  const rawMidArr = new Float32Array(STEPS);
-  const rawOutArr = new Float32Array(STEPS);
-  const bgInArr = new Float32Array(STEPS);
-  const bgInMaxArr = new Float32Array(STEPS);
-  const bgOutArr = new Float32Array(STEPS);
-  const bgCInArr = new Float32Array(STEPS);
-  const cStepArr = new Float32Array(STEPS);
-  const normGradArr = new Float32Array(STEPS);
-  const tangGradArr = new Float32Array(STEPS);
-  const validArr = new Uint8Array(STEPS);
-
-  const evalLine = (
-    d: number,
-    ax: number,
-    ay: number,
-    tiltRad: number,
-    spanNeg: number,
-    spanPos: number
-  ): ScoredSideLine => {
-    const cs = Math.cos(tiltRad);
-    const sn = Math.sin(tiltRad);
-    const nx = ax * cs - ay * sn;
-    const ny = ax * sn + ay * cs;
-    const tx = -ny;
-    const ty = nx;
-    const bx = seedX + ax * d;
-    const by = seedY + ay * d;
-    const rho = bx * nx + by * ny;
-
-    let valid = 0;
-    const invSteps = 1 / (STEPS - 1);
-    for (let k = 0; k < STEPS; k++) {
-      const u = spanNeg + (spanPos - spanNeg) * (k * invSteps);
-      const px = Math.round(bx + tx * u);
-      const py = Math.round(by + ty * u);
-      if (px < 3 || px >= w - 3 || py < 3 || py >= h - 3) {
-        validArr[k] = 0;
-        continue;
-      }
-      validArr[k] = 1;
-      valid++;
-
-      const in1X = Math.max(0, Math.min(w - 1, Math.round(px - nx * 2)));
-      const in1Y = Math.max(0, Math.min(h - 1, Math.round(py - ny * 2)));
-      const in2X = Math.max(0, Math.min(w - 1, Math.round(px - nx * 4)));
-      const in2Y = Math.max(0, Math.min(h - 1, Math.round(py - ny * 4)));
-      const out1X = Math.max(0, Math.min(w - 1, Math.round(px + nx * 2)));
-      const out1Y = Math.max(0, Math.min(h - 1, Math.round(py + ny * 2)));
-      const out2X = Math.max(0, Math.min(w - 1, Math.round(px + nx * 4)));
-      const out2Y = Math.max(0, Math.min(h - 1, Math.round(py + ny * 4)));
-      const m1X = Math.max(0, Math.min(w - 1, Math.round(px - nx)));
-      const m1Y = Math.max(0, Math.min(h - 1, Math.round(py - ny)));
-      const p1X = Math.max(0, Math.min(w - 1, Math.round(px + nx)));
-      const p1Y = Math.max(0, Math.min(h - 1, Math.round(py + ny)));
-
-      const iCur = py * w + px;
-      const iIn1 = in1Y * w + in1X;
-      const iIn2 = in2Y * w + in2X;
-      const iOut1 = out1Y * w + out1X;
-      const iOut2 = out2Y * w + out2X;
-      const iM1 = m1Y * w + m1X;
-      const iP1 = p1Y * w + p1X;
-
-      // Symmetric inward/outward paper background (zero artificial bias on internal text lines)
-      const lIn1 = bgL[iIn1];
-      const lIn2 = bgL[iIn2];
-      bgInArr[k] = (lIn1 + lIn2) * 0.5;
-      bgInMaxArr[k] = lIn1 > lIn2 ? lIn1 : lIn2;
-      bgCInArr[k] = (bgC[iIn1] + bgC[iIn2]) * 0.5;
-      bgOutArr[k] = (bgL[iOut1] + bgL[iOut2]) * 0.5;
-      cStepArr[k] = Math.abs(bgC[iIn2] - bgC[iOut2]);
-
-      // Smoothed raw luma for multi-width paper-on-paper shadow valley detection
-      rawInArr[k] = (smL[iIn1] + smL[iIn2]) * 0.5;
-      rawOutArr[k] = (smL[iOut1] + smL[iOut2]) * 0.5;
-      const curL = smL[iCur];
-      const m1L = smL[iM1];
-      const p1L = smL[iP1];
-      rawMidArr[k] = curL < m1L ? (curL < p1L ? curL : p1L) : m1L < p1L ? m1L : p1L;
-
-      // Directional Sobel projection: straight paper edges have high normal gradient & LOW tangential clutter
-      // (printed characters have high tangential gradient, separating true sheet edges from text rows!)
-      const nG0 = Math.abs(gradX[iCur] * nx + gradY[iCur] * ny);
-      const nGm = Math.abs(gradX[iM1] * nx + gradY[iM1] * ny);
-      const nGp = Math.abs(gradX[iP1] * nx + gradY[iP1] * ny);
-      normGradArr[k] = nG0 > nGm ? (nG0 > nGp ? nG0 : nGp) : nGm > nGp ? nGm : nGp;
-      tangGradArr[k] = Math.abs(gradX[iCur] * tx + gradY[iCur] * ty);
-    }
-
-    if (valid < 11) {
-      return {
-        nx,
-        ny,
-        rho,
-        d,
-        score: 0,
-        surfaceStep: 0,
-        signedStep: 0,
-        inPaperRatio: 0,
-        creaseSupport: 0,
-        tilt: tiltRad,
-      };
-    }
-
-    let startCap = 0;
-    let endCap = 0;
-    let sumSc = 0;
-    let bgSignedSum = 0;
-    let cStepSum = 0;
-    let inPaperHits = 0;
-    let creaseHits = 0;
-    let creaseSum = 0;
-    let curRun = 0;
-    let maxRun = 0;
-
-    for (let k = 0; k < STEPS; k++) {
-      if (!validArr[k]) {
-        curRun = 0;
-        continue;
-      }
-      const bgIn = bgInArr[k];
-      const bgOut = bgOutArr[k];
-      const bgStep = bgIn - bgOut;
-      const absBg = Math.abs(bgStep);
-
-      // INSIDE-MUST-BE-PAPER CONSTRAINT (Shadow-Tolerant):
-      // Phone/hand shadows darken paper luminance by up to 40-45% while keeping chromaticity neutral,
-      // whereas wooden/colored desks shift chroma strongly. Weight downward luma softly (0.50) and chroma strictly (1.45).
-      const dL = bgInMaxArr[k] - baseL;
-      const lumaErr = dL < 0 ? -dL * 0.5 : dL;
-      const chromaErr = Math.abs(bgCInArr[k] - baseC) * 1.45;
-      const inToneErr = lumaErr + chromaErr;
-      const inPaperW = inToneErr <= 44 ? 1.0 : inToneErr >= 72 ? 0.0 : (72 - inToneErr) / 28;
-      if (inPaperW >= 0.45) inPaperHits++;
-
-      bgSignedSum += bgStep * inPaperW;
-      cStepSum += cStepArr[k] * inPaperW;
-
-      // 3-point tangent-smoothed shadow profile (averages out text characters, preserves straight sheet shadows)
-      const k0 = k > 0 && validArr[k - 1] ? k - 1 : k;
-      const k2 = k + 1 < STEPS && validArr[k + 1] ? k + 1 : k;
-      const smIn = (rawInArr[k0] + rawInArr[k] * 2 + rawInArr[k2]) * 0.25;
-      const smMid = (rawMidArr[k0] + rawMidArr[k] * 2 + rawMidArr[k2]) * 0.25;
-      const smOut = (rawOutArr[k0] + rawOutArr[k] * 2 + rawOutArr[k2]) * 0.25;
-      const smValley = (smIn < smOut ? smIn : smOut) - smMid;
-      const smMicroStep = Math.abs(smIn - smOut);
-
-      // Directional straightness filter: paper edges are smooth along tangent, text strokes are noisy
-      const nG = (normGradArr[k0] + normGradArr[k] * 2 + normGradArr[k2]) * 0.25;
-      const tG = (tangGradArr[k0] + tangGradArr[k] * 2 + tangGradArr[k2]) * 0.25;
-      const straightness = nG > 1.5 ? Math.max(0, 1 - (tG / (nG + 1.5)) * 1.15) : 0;
-
-      let sc = 0;
-      // Suppress false internal specular glare boundaries on glossy plastic sleeves
-      // (lamp reflections create a bright >=240 patch over normal bright paper with zero color change and no shadow valley)
-      const isPlasticGlareBorder =
-        plasticSleeve &&
-        ((bgIn >= 240 && bgOut >= baseL - 28 && bgOut <= 238) ||
-          (bgOut >= 240 && bgIn >= baseL - 28 && bgIn <= 238)) &&
-        cStepArr[k] < 9 &&
-        smValley < 2.2;
-
-      // 1) Bidirectional text-free paper-background surface step
-      if (!isPlasticGlareBorder && absBg >= 2.8) {
-        sc = Math.min(1.0, (absBg - 1.4) / 14);
-      }
-      // 2) Chromaticity tint step (cool white paper vs warm cream desk/sheet)
-      if (!isPlasticGlareBorder && cStepArr[k] >= 3.4) {
-        const csVal = Math.min(0.9, (cStepArr[k] - 2.0) / 10.5);
-        if (csVal > sc) sc = csVal;
-      }
-
-      // 3) Paper-on-Paper Directional Contact Shadow & Hairline Edge Detector (Shadow-Tolerant, Text-Immune):
-      // Works even when BOTH sides are bright white sheets OR darkened under a 40% phone shadow,
-      // while strictly rejecting printed text rows & text-block margins!
-      let creaseSc = 0;
-      const bothPaperLike =
-        bgIn >= Math.max(68, baseL * 0.45) &&
-        bgOut >= Math.max(58, baseL * 0.4) &&
-        Math.abs(bgCInArr[k] - baseC) <= 22 &&
-        cStepArr[k] <= 24;
-      // Both sides adjacent to a real paper-on-paper edge must be clean paper margins (not dark printed text!)
-      const inIsCleanPaper = bgIn - smIn <= 15;
-      const outIsCleanPaper = bgOut - smOut <= 15;
-      // Paper contact shadow is gray (never jet-black printed ink < 46% of local paper brightness)
-      const isShadowNotInk = smMid >= bgIn * 0.46;
-      // Straight paper shadow varies smoothly along the border, whereas broken text words jump sharply
-      const midJitter =
-        Math.abs(rawMidArr[k] - rawMidArr[k0]) + Math.abs(rawMidArr[k] - rawMidArr[k2]);
-      const smoothAlongEdge = midJitter <= 22;
-
-      if (
-        !isPlasticGlareBorder &&
-        bothPaperLike &&
-        inIsCleanPaper &&
-        outIsCleanPaper &&
-        isShadowNotInk &&
-        smoothAlongEdge
-      ) {
-        // 3a) Smooth dark contact-shadow valley between two stacked clean sheets
-        if (smValley >= 1.8 && smValley <= 48) {
-          const vs = Math.min(0.98, (smValley - 1.1) / 7.2) * (0.48 + 0.52 * straightness);
-          if (vs > creaseSc) creaseSc = vs;
-        }
-        // 3b) Clean straight step between two stacked sheets (uses TEXT-FREE bgL step, never text-margin!)
-        if (absBg >= 3.2 && nG >= 2.8 && straightness >= 0.45) {
-          const gs = Math.min(0.96, (Math.max(absBg, nG) - 2.0) / 11.0) * straightness;
-          if (gs > creaseSc) creaseSc = gs;
-        }
-      }
-
-      if (creaseSc > sc) sc = creaseSc;
-
-      // Gate edge evidence strictly by inward paper validity
-      sc *= inPaperW;
-      const gatedCrease = creaseSc * inPaperW;
-
-      if (gatedCrease >= 0.18) {
-        creaseHits++;
-        creaseSum += gatedCrease;
-      }
-
-      if (sc >= 0.16) {
-        sumSc += sc;
-        curRun++;
-        if (curRun > maxRun) maxRun = curRun;
-        // Rounded-corner friendly cap zones: inset slightly from extreme corners
-        if (k >= 1 && k <= 6) startCap++;
-        if (k >= STEPS - 7 && k <= STEPS - 2) endCap++;
-      } else {
-        curRun = 0;
-      }
-    }
-
-    const inPaperRatio = inPaperHits / valid;
-    if (inPaperRatio < 0.52) {
-      return {
-        nx,
-        ny,
-        rho,
-        d,
-        score: 0,
-        surfaceStep: 0,
-        signedStep: 0,
-        inPaperRatio,
-        creaseSupport: 0,
-        tilt: tiltRad,
-      };
-    }
-
-    const meanSc = sumSc / valid;
-    const signedStep = bgSignedSum / valid;
-    const consistentBgStep = Math.abs(signedStep);
-    const avgCStep = cStepSum / valid;
-    const surfaceStep = Math.max(consistentBgStep, avgCStep * 0.9);
-    const runRatio = maxRun / valid;
-
-    // Require high continuity + cap coverage for paper-on-paper crease to count as a real sheet edge
-    // (rejects short internal text rows or dashed table lines!)
-    const capOk = startCap >= 2 && endCap >= 2;
-    const rawCreaseRatio = creaseHits / valid;
-    const creaseSupport =
-      capOk && rawCreaseRatio >= 0.46 && runRatio >= 0.36
-        ? Math.min(1, (creaseSum / valid) * (0.85 + 0.5 * runRatio))
-        : 0;
-
-    const effectiveStep = Math.max(surfaceStep, creaseSupport * 11.5);
-    const capMul =
-      startCap >= 3 && endCap >= 3
-        ? 1.42
-        : startCap >= 2 && endCap >= 2
-        ? 1.24
-        : startCap >= 1 && endCap >= 1
-        ? 0.9
-        : 0.24;
-    const surfMul = effectiveStep >= 3.2 ? 1.28 : effectiveStep >= 1.8 ? 1.04 : 0.62;
-    const contMul = 0.82 + 0.32 * Math.min(1, runRatio * 1.4);
-    const paperMul = 0.55 + 0.45 * inPaperRatio;
-
-    return {
-      nx,
-      ny,
-      rho,
-      d,
-      score: meanSc * capMul * surfMul * contMul * paperMul,
-      surfaceStep,
-      signedStep,
-      inPaperRatio,
-      creaseSupport,
-      tilt: tiltRad,
-    };
-  };
-
-  // Coarse-to-fine side scanner with configurable angular range
-  const defaultCoarseTilts = [-0.085, 0, 0.085];
-  const anchorCoarseTilts = [-0.24, -0.16, -0.08, 0, 0.08, 0.16, 0.24]; // 4.6° step catches thin tilted paper-on-paper rims cleanly
-  const scanSide = (
-    ax: number,
-    ay: number,
-    dMin: number,
-    dMax: number,
-    spanNeg: number,
-    spanPos: number,
-    coarseTiltsArr: number[] = defaultCoarseTilts,
-    fineSpan = 0.05,
-    fineStep = 0.025
-  ): ScoredSideLine[] => {
-    const prof: ScoredSideLine[] = [];
-    for (let d = dMin; d <= dMax; d += 2) {
-      let best: ScoredSideLine = {
-        nx: ax,
-        ny: ay,
-        rho: 0,
-        d,
-        score: 0,
-        surfaceStep: 0,
-        signedStep: 0,
-        inPaperRatio: 0,
-        creaseSupport: 0,
-        tilt: 0,
-      };
-      for (let t = 0; t < coarseTiltsArr.length; t++) {
-        const ev = evalLine(d, ax, ay, coarseTiltsArr[t], spanNeg, spanPos);
-        if (ev.score > best.score) best = ev;
-      }
-      prof.push(best);
-    }
-
-    const coarsePeaks: ScoredSideLine[] = [];
-    for (let k = 1; k < prof.length - 1; k++) {
-      const cur = prof[k];
-      if (cur.score >= 0.15 && cur.score >= prof[k - 1].score && cur.score >= prof[k + 1].score) {
-        coarsePeaks.push(cur);
-      }
-    }
-    if (prof.length >= 2 && prof[prof.length - 1].score >= 0.26) {
-      coarsePeaks.push(prof[prof.length - 1]);
-    }
-    coarsePeaks.sort((a, b) => b.score - a.score);
-
-    const topCoarse: ScoredSideLine[] = [];
-    for (let i = 0; i < coarsePeaks.length; i++) {
-      const pk = coarsePeaks[i];
-      if (topCoarse.every((c) => Math.abs(c.d - pk.d) >= 4)) {
-        topCoarse.push(pk);
-        if (topCoarse.length >= 5) break;
-      }
-    }
-
-    const refined: ScoredSideLine[] = [];
-    for (let i = 0; i < topCoarse.length; i++) {
-      const pk = topCoarse[i];
-      let best = pk;
-      for (let dd = -1; dd <= 1; dd++) {
-        const nd = pk.d + dd;
-        if (nd < dMin || nd > dMax) continue;
-        for (let dt = -fineSpan; dt <= fineSpan + 1e-4; dt += fineStep) {
-          const ev = evalLine(nd, ax, ay, pk.tilt + dt, spanNeg, spanPos);
-          if (ev.score > best.score) best = ev;
-        }
-      }
-      refined.push(best);
-    }
-
-    refined.sort((a, b) => b.score - a.score);
-    return refined.slice(0, 5);
-  };
-
-  // Measure the physical paper endpoints [uNeg, uPos] along an Anchor Edge's tangent from seed's orthogonal foot
-  const measureAnchorExtent = (
-    line: ScoredSideLine
-  ): { uNeg: number; uPos: number; dPerp: number } => {
-    const nx = line.nx;
-    const ny = line.ny;
-    const tx = -ny;
-    const ty = nx;
-    const dPerp = Math.max(6, line.rho - (seedX * nx + seedY * ny));
-    const footX = seedX + nx * dPerp;
-    const footY = seedY + ny * dPerp;
-    const maxWalk = Math.round(Math.hypot(w, h) * 0.55);
-
-    const walkDir = (dir: number): number => {
-      let lastGood = 0;
-      let misses = 0;
-      for (let u = 2; u <= maxWalk; u += 2) {
-        const px = Math.round(footX + tx * (u * dir));
-        const py = Math.round(footY + ty * (u * dir));
-        if (px < 3 || px >= w - 3 || py < 3 || py >= h - 3) break;
-
-        const inX = Math.max(0, Math.min(w - 1, Math.round(px - nx * 2.5)));
-        const inY = Math.max(0, Math.min(h - 1, Math.round(py - ny * 2.5)));
-        const outX = Math.max(0, Math.min(w - 1, Math.round(px + nx * 2.5)));
-        const outY = Math.max(0, Math.min(h - 1, Math.round(py + ny * 2.5)));
-        const iIn = inY * w + inX;
-        const iOut = outY * w + outX;
-        const iCur = py * w + px;
-
-        const dLWalk = bgL[iIn] - baseL;
-        const inToneErr = (dLWalk < 0 ? -dLWalk * 0.5 : dLWalk) + Math.abs(bgC[iIn] - baseC) * 1.4;
-        const absBg = Math.abs(bgL[iIn] - bgL[iOut]);
-        const cStep = Math.abs(bgC[iIn] - bgC[iOut]);
-        const rawIn = smL[iIn];
-        const rawOut = smL[iOut];
-        const rawMid = smL[iCur];
-        const valley = (rawIn < rawOut ? rawIn : rawOut) - rawMid;
-        const nG = Math.abs(gradX[iCur] * nx + gradY[iCur] * ny);
-
-        const isPaperIn = inToneErr <= 58;
-        const hasEdge =
-          absBg >= 2.4 || cStep >= 3.2 || (valley >= 2.0 && valley <= 40) || nG >= 3.8;
-        if (isPaperIn && hasEdge) {
-          lastGood = u;
-          misses = 0;
-        } else {
-          misses++;
-          // Allow bridging up to 3 consecutive misses (spiral holes / rounded corner cutouts)
-          if (misses > 3) break;
-        }
-      }
-      return lastGood;
-    };
-
-    const negDist = walkDir(-1);
-    const posDist = walkDir(1);
-    const minExtent = Math.min(w, h) * 0.14;
-    return {
-      uNeg: -Math.max(minExtent, negDist),
-      uPos: Math.max(minExtent, posDist),
-      dPerp,
-    };
-  };
-
-  const maxAxisDist = (ax: number, ay: number): number => {
-    let md = Math.hypot(w, h);
-    if (ax > 1e-4) md = Math.min(md, (w - 4 - seedX) / ax);
-    else if (ax < -1e-4) md = Math.min(md, (seedX - 3) / -ax);
-    if (ay > 1e-4) md = Math.min(md, (h - 4 - seedY) / ay);
-    else if (ay < -1e-4) md = Math.min(md, (seedY - 3) / -ay);
-    return Math.max(12, Math.floor(md));
-  };
-
-  // Strict 5x5 Interior + Inner-Border-Strip Purity Evaluator:
-  // Rejects quads that enclose slabs of dark desk/mousepad/keyboard while tolerating natural phone shadows on paper!
-  const evaluateQuadPurity = (
-    q: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]
-  ): { meanPurity: number; badFrac: number; edgeBandBadMax: number } => {
-    let purSum = 0;
-    let badCnt = 0;
-    let totalCnt = 0;
-    let topBad = 0;
-    let botBad = 0;
-    let leftBad = 0;
-    let rightBad = 0;
-    const G = 5;
-    for (let gy = 0; gy < G; gy++) {
-      const v = 0.09 + (gy / (G - 1)) * 0.82;
-      for (let gx = 0; gx < G; gx++) {
-        const u = 0.09 + (gx / (G - 1)) * 0.82;
-        const ix = Math.round(
-          ((1 - u) * (1 - v) * q[0].x +
-            u * (1 - v) * q[1].x +
-            u * v * q[2].x +
-            (1 - u) * v * q[3].x) *
-            w
-        );
-        const iy = Math.round(
-          ((1 - u) * (1 - v) * q[0].y +
-            u * (1 - v) * q[1].y +
-            u * v * q[2].y +
-            (1 - u) * v * q[3].y) *
-            h
-        );
-        if (ix >= 0 && ix < w && iy >= 0 && iy < h) {
-          const idx = iy * w + ix;
-          const dLP = bgL[idx] - baseL;
-          const dTone = (dLP < 0 ? -dLP * 0.5 : dLP) + Math.abs(bgC[idx] - baseC) * 1.4;
-          purSum += Math.max(0, 1 - dTone / 52);
-          const isBad = dTone > 60 ? 1 : 0;
-          badCnt += isBad;
-          totalCnt++;
-          if (gy === 0 && gx >= 1 && gx <= G - 2) topBad += isBad;
-          if (gy === G - 1 && gx >= 1 && gx <= G - 2) botBad += isBad;
-          if (gx === 0 && gy >= 1 && gy <= G - 2) leftBad += isBad;
-          if (gx === G - 1 && gy >= 1 && gy <= G - 2) rightBad += isBad;
-        }
-      }
-    }
-    return {
-      meanPurity: totalCnt > 0 ? purSum / totalCnt : 0,
-      badFrac: totalCnt > 0 ? badCnt / totalCnt : 1,
-      edgeBandBadMax: Math.max(topBad, botBad, leftBad, rightBad) / (G - 2),
-    };
-  };
-
-  // Backwards-compatible scalar helper used by Stage 5 region-grow backup
-  const computeInteriorPurity = (
-    q: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]
-  ): number => evaluateQuadPurity(q).meanPurity;
-
-  // Smart proportional first-enclosure skip check:
-  // Strongly prefers the TOP sheet when stacked on other white sheets (both surface steps AND continuous creases!)
-  // while ignoring internal dark-text-to-margin drops.
-  const hasCloserRealSheetEdge = (
-    candidates: ScoredSideLine[],
-    outer: ScoredSideLine,
-    minStep: number,
-    scoreFrac: number
-  ): boolean => {
-    const reqStep = Math.max(minStep, Math.min(20, outer.surfaceStep) * 0.3);
-    return candidates.some((p) => {
-      if (p.d >= outer.d - 4) return false;
-      if (p.signedStep < -5.5 && outer.signedStep > 20) return false;
-      const strongStep =
-        p.surfaceStep >= reqStep && p.score >= Math.max(0.42, outer.score * scoreFrac);
-      const strongPaperCrease =
-        p.creaseSupport >= 0.36 && p.score >= Math.max(0.36, outer.score * 0.34);
-      return strongStep || strongPaperCrease;
-    });
-  };
-
-  // Sub-sample paperMask points once to project tight initial spans for each candidate orientation
-  const maskPts: number[] = [];
-  if (useMask) {
-    const step = Math.max(1, Math.floor(bfsTail / 300));
-    for (let i = 0; i < bfsTail; i += step) {
-      const idx = bfsQueue[i];
-      maskPts.push((idx % w) - seedX, ((idx / w) | 0) - seedY);
-    }
-  }
-
-  let bestQuad: [CornerPoint, CornerPoint, CornerPoint, CornerPoint] | null = null;
-  let bestScore = 0.86; // calibrated confidence threshold (rejects blank walls & random clutter)
-
-  const dMinAxis = Math.max(9, Math.round(Math.min(w, h) * 0.09));
-  const cornerMargin = Math.max(w, h) * 0.06;
-
-  // Shared quad combination scorer used by both Anchor-Edge (Stage 3A) and Rotated fallback (Stage 3B)
-  const evaluateQuadGrid = (
-    topCands: ScoredSideLine[],
-    botCands: ScoredSideLine[],
-    leftCands: ScoredSideLine[],
-    rightCands: ScoredSideLine[],
-    extraBonusFn?: (
-      lt: ScoredSideLine,
-      lb: ScoredSideLine,
-      ll: ScoredSideLine,
-      lr: ScoredSideLine
-    ) => number
-  ) => {
-    for (let ti = 0; ti < topCands.length; ti++) {
-      const lt = topCands[ti];
-      for (let bi = 0; bi < botCands.length; bi++) {
-        const lb = botCands[bi];
-        for (let li = 0; li < leftCands.length; li++) {
-          const ll = leftCands[li];
-          for (let ri = 0; ri < rightCands.length; ri++) {
-            const lr = rightCands[ri];
-            const p1 = intersectOrientedLines(lt, ll);
-            const p2 = intersectOrientedLines(lt, lr);
-            const p3 = intersectOrientedLines(lb, lr);
-            const p4 = intersectOrientedLines(lb, ll);
-            if (!p1 || !p2 || !p3 || !p4) continue;
-
-            if (
-              p1.x < -cornerMargin ||
-              p1.x > w + cornerMargin ||
-              p1.y < -cornerMargin ||
-              p1.y > h + cornerMargin ||
-              p2.x < -cornerMargin ||
-              p2.x > w + cornerMargin ||
-              p2.y < -cornerMargin ||
-              p2.y > h + cornerMargin ||
-              p3.x < -cornerMargin ||
-              p3.x > w + cornerMargin ||
-              p3.y < -cornerMargin ||
-              p3.y > h + cornerMargin ||
-              p4.x < -cornerMargin ||
-              p4.x > w + cornerMargin ||
-              p4.y < -cornerMargin ||
-              p4.y > h + cornerMargin
-            ) {
-              continue;
-            }
-
-            const q = orderCornersTLTRBRBL([
-              {
-                x: Math.max(0.004, Math.min(0.996, p1.x / w)),
-                y: Math.max(0.004, Math.min(0.996, p1.y / h)),
-              },
-              {
-                x: Math.max(0.004, Math.min(0.996, p2.x / w)),
-                y: Math.max(0.004, Math.min(0.996, p2.y / h)),
-              },
-              {
-                x: Math.max(0.004, Math.min(0.996, p3.x / w)),
-                y: Math.max(0.004, Math.min(0.996, p3.y / h)),
-              },
-              {
-                x: Math.max(0.004, Math.min(0.996, p4.x / w)),
-                y: Math.max(0.004, Math.min(0.996, p4.y / h)),
-              },
-            ]);
-
-            if (!isConvexQuad(q) || !hasValidQuadAngles(q)) continue;
-            const ar = quadArea(q);
-            if (ar < 0.1 || ar > 0.95) continue;
-            const centerMargin = pointInQuadMargin(seed, q);
-            if (centerMargin < 0) continue;
-
-            const { meanPurity, badFrac, edgeBandBadMax } = evaluateQuadPurity(q);
-            // Hard background-bleeding gate: reject quads enclosing slabs of mousepad/desk/keyboard
-            if (badFrac > 0.35 || edgeBandBadMax > 0.7) continue;
-
-            const sideAvg =
-              (Math.min(1.75, lt.score) +
-                Math.min(1.75, lb.score) +
-                Math.min(1.75, ll.score) +
-                Math.min(1.75, lr.score)) *
-              0.25;
-            const minSide = Math.min(lt.score, lb.score, ll.score, lr.score);
-            // Give equal first-class credit to both high-contrast desk edges AND continuous paper-on-paper creases
-            const realSurfSides =
-              (lt.surfaceStep >= 3.0 || lt.creaseSupport >= 0.36 ? 1 : 0) +
-              (lb.surfaceStep >= 3.0 || lb.creaseSupport >= 0.36 ? 1 : 0) +
-              (ll.surfaceStep >= 3.0 || ll.creaseSupport >= 0.36 ? 1 : 0) +
-              (lr.surfaceStep >= 3.0 || lr.creaseSupport >= 0.36 ? 1 : 0);
-            const surfBonus = realSurfSides * 0.15;
-            const framingBonus =
-              ar < 0.22
-                ? ar * 0.75
-                : ar <= 0.72
-                ? 0.165
-                : Math.max(0, 0.165 - (ar - 0.72) * 0.65);
-
-            // Decisive skip penalty: outer stack/desk border cannot outscore a closer real top-sheet edge!
-            let skipPen = 0;
-            if (hasCloserRealSheetEdge(leftCands, ll, 3.6, 0.58)) skipPen += 0.85;
-            if (hasCloserRealSheetEdge(rightCands, lr, 3.6, 0.58)) skipPen += 0.85;
-            if (hasCloserRealSheetEdge(topCands, lt, 4.0, 0.62)) skipPen += 0.85;
-            if (hasCloserRealSheetEdge(botCands, lb, 4.0, 0.62)) skipPen += 0.85;
-
-            const bgPen = badFrac * 2.1 + Math.max(0, edgeBandBadMax - 0.2) * 1.5;
-
-            // Bounded temporal lock-prior bonus: once locked, prevents tie-break edge flipping
-            // onto competing folds/background lines while still allowing smooth real movement
-            let lockPrior = 0;
-            if (prevCorners) {
-              const prevDelta =
-                (Math.hypot(q[0].x - prevCorners[0].x, q[0].y - prevCorners[0].y) +
-                  Math.hypot(q[1].x - prevCorners[1].x, q[1].y - prevCorners[1].y) +
-                  Math.hypot(q[2].x - prevCorners[2].x, q[2].y - prevCorners[2].y) +
-                  Math.hypot(q[3].x - prevCorners[3].x, q[3].y - prevCorners[3].y)) *
-                0.25;
-              if (prevDelta < 0.14) {
-                lockPrior = 0.28 * (1 - prevDelta / 0.14);
-              }
-            }
-
-            const extraBonus = extraBonusFn ? extraBonusFn(lt, lb, ll, lr) : 0;
-
-            const total =
-              sideAvg * 1.15 +
-              minSide * 0.45 +
-              meanPurity * 0.8 +
-              surfBonus +
-              framingBonus +
-              lockPrior +
-              extraBonus -
-              skipPen -
-              bgPen;
-
-            if (total > bestScore) {
-              bestScore = total;
-              bestQuad = q;
-            }
-          }
-        }
-      }
-    }
-  };
-
-  // Stage 3A: Phone-Parallel Anchor-Edge ("Mép chuẩn") Discovery -> Derive Remaining 3 Edges
-  // Prioritizes the crispest paper edge nearly parallel to the phone screen border (±17°),
-  // measures its physical endpoints, and projects the opposite & 2 perpendicular edges from it.
-  let cardSpanL = -w * 0.26;
-  let cardSpanR = w * 0.26;
-  let cardSpanT = -h * 0.28;
-  let cardSpanB = h * 0.28;
-  if (maskPts.length >= 40) {
-    const xs: number[] = [];
-    const ys: number[] = [];
-    for (let i = 0; i < maskPts.length; i += 2) {
-      xs.push(maskPts[i]);
-      ys.push(maskPts[i + 1]);
-    }
-    xs.sort((a, b) => a - b);
-    ys.sort((a, b) => a - b);
-    const p10 = Math.floor(xs.length * 0.1);
-    const p90 = Math.min(xs.length - 1, Math.floor(xs.length * 0.9));
-    cardSpanL = Math.min(-w * 0.12, Math.max(-w * 0.42, xs[p10] * 0.86));
-    cardSpanR = Math.max(w * 0.12, Math.min(w * 0.42, xs[p90] * 0.86));
-    cardSpanT = Math.min(-h * 0.12, Math.max(-h * 0.42, ys[p10] * 0.86));
-    cardSpanB = Math.max(h * 0.12, Math.min(h * 0.42, ys[p90] * 0.86));
-  }
-
-  type CardinalSide = 'T' | 'B' | 'L' | 'R';
-  interface AnchorCandidate {
-    side: CardinalSide;
-    line: ScoredSideLine;
-    sameSideCands: ScoredSideLine[];
-    anchorScore: number;
-  }
-
-  const cardSpecs: Array<{
-    side: CardinalSide;
-    ax: number;
-    ay: number;
-    spanNeg: number;
-    spanPos: number;
-  }> = [
-    { side: 'T', ax: 0, ay: -1, spanNeg: cardSpanL, spanPos: cardSpanR },
-    { side: 'B', ax: 0, ay: 1, spanNeg: cardSpanL, spanPos: cardSpanR },
-    { side: 'L', ax: -1, ay: 0, spanNeg: cardSpanT, spanPos: cardSpanB },
-    { side: 'R', ax: 1, ay: 0, spanNeg: cardSpanT, spanPos: cardSpanB },
-  ];
-
-  let bestHAnchor: AnchorCandidate | null = null;
-  let bestVAnchor: AnchorCandidate | null = null;
-
-  for (let si = 0; si < cardSpecs.length; si++) {
-    const spec = cardSpecs[si];
-    const maxD = maxAxisDist(spec.ax, spec.ay);
-    const cands = scanSide(
-      spec.ax,
-      spec.ay,
-      dMinAxis,
-      maxD,
-      spec.spanNeg,
-      spec.spanPos,
-      anchorCoarseTilts,
-      0.06,
-      0.03
-    );
-    for (let ci = 0; ci < cands.length; ci++) {
-      const ln = cands[ci];
-      if (ln.score < 0.42) continue;
-      // Closer to parallel with phone border = stronger anchor authority
-      const phoneAlignMul = 1 + 0.24 * Math.max(0, 1 - Math.abs(ln.tilt) / 0.35);
-      const surfFactor = ln.surfaceStep >= 3.2 || ln.creaseSupport >= 0.36 ? 1.18 : 0.85;
-      // Prefer innermost real top-sheet edge as Anchor so measureAnchorExtent measures the TOP sheet, not the stack below!
-      const isOuterSkipped = hasCloserRealSheetEdge(cands, ln, 3.6, 0.48);
-      const innerMul = isOuterSkipped ? 0.55 : 1.0;
-      const anchorScore = ln.score * phoneAlignMul * surfFactor * innerMul;
-      const cand: AnchorCandidate = {
-        side: spec.side,
-        line: ln,
-        sameSideCands: cands,
-        anchorScore,
-      };
-      if (spec.side === 'T' || spec.side === 'B') {
-        if (!bestHAnchor || anchorScore > bestHAnchor.anchorScore) bestHAnchor = cand;
-      } else {
-        if (!bestVAnchor || anchorScore > bestVAnchor.anchorScore) bestVAnchor = cand;
-      }
-    }
-  }
-
-  const anchors: AnchorCandidate[] = [];
-  if (bestHAnchor) anchors.push(bestHAnchor);
-  if (bestVAnchor) anchors.push(bestVAnchor);
-  anchors.sort((a, b) => b.anchorScore - a.anchorScore);
-
-  for (let ai = 0; ai < anchors.length; ai++) {
-    // Early exit when primary phone-parallel anchor already yields a rock-solid lock
-    if (ai > 0 && bestScore >= 3.65) break;
-    const anc = anchors[ai];
-    const line = anc.line;
-    const anx = line.nx;
-    const any = line.ny;
-    const atx = -any;
-    const aty = anx;
-
-    // 1) Measure physical paper endpoints [uNeg, uPos] along the Anchor Edge
-    const { uNeg, uPos, dPerp } = measureAnchorExtent(line);
-    const anchorLen = Math.max(20, uPos - uNeg);
-
-    // 2) Scan the Opposite edge tightly across the anchor's physical span (note inverted tangent sign!)
-    const maxOpp = maxAxisDist(-anx, -any);
-    let oppCands = scanSide(
-      -anx,
-      -any,
-      dMinAxis,
-      maxOpp,
-      -uPos * 0.92,
-      -uNeg * 0.92,
-      [-0.08, 0, 0.08],
-      0.04,
-      0.02
-    );
-    // Pick the innermost strong real sheet edge as opposite anchor (not an outer underlying sheet!)
-    const realOppCands = oppCands
-      .filter((p) => (p.surfaceStep >= 3.0 || p.creaseSupport >= 0.36) && p.score >= 0.42)
-      .sort((a, b) => a.d - b.d);
-    const oppAnchor = realOppCands[0] || oppCands[0];
-    const estOppD = oppAnchor
-      ? oppAnchor.d
-      : anc.side === 'T' || anc.side === 'B'
-      ? Math.min(maxOpp, h * 0.34)
-      : Math.min(maxOpp, w * 0.34);
-
-    // 3) Scan the 2 Perpendicular edges tightly between [Anchor, Opposite]
-    // Along P+ (atx, aty), tangent is (-anx, -any) -> Anchor at -dPerp, Opposite at +estOppD
-    const maxPPlus = maxAxisDist(atx, aty);
-    const pPlusCands = scanSide(
-      atx,
-      aty,
-      dMinAxis,
-      maxPPlus,
-      -dPerp * 0.92,
-      estOppD * 0.92,
-      [-0.09, 0, 0.09],
-      0.045,
-      0.0225
-    );
-    // Along P- (-atx, -aty), tangent is (+anx, +any) -> Opposite at -estOppD, Anchor at +dPerp
-    const maxPMinus = maxAxisDist(-atx, -aty);
-    const pMinusCands = scanSide(
-      -atx,
-      -aty,
-      dMinAxis,
-      maxPMinus,
-      -estOppD * 0.92,
-      dPerp * 0.92,
-      [-0.09, 0, 0.09],
-      0.045,
-      0.0225
-    );
-
-    // 4) If Opposite side was initially weak, refine it tightly between the crisp perpendicular pair
-    const oppWeak = !oppAnchor || (oppAnchor.surfaceStep < 3.5 && oppAnchor.creaseSupport < 0.45);
-    if (
-      oppWeak &&
-      pPlusCands[0] &&
-      pMinusCands[0] &&
-      (pPlusCands[0].surfaceStep >= 3.0 || pPlusCands[0].creaseSupport >= 0.42) &&
-      (pMinusCands[0].surfaceStep >= 3.0 || pMinusCands[0].creaseSupport >= 0.42)
-    ) {
-      const refOpp = scanSide(
-        -anx,
-        -any,
-        dMinAxis,
-        maxOpp,
-        -pPlusCands[0].d * 0.92,
-        pMinusCands[0].d * 0.92,
-        [-0.08, 0, 0.08],
-        0.04,
-        0.02
-      );
-      if (refOpp.length > 0) oppCands = refOpp;
-    }
-
-    if (oppCands.length === 0 || pPlusCands.length === 0 || pMinusCands.length === 0) {
-      continue;
-    }
-
-    // Reuse the discovered Anchor Edge directly alongside distinct peaks on its side
-    const anchorSideCands: ScoredSideLine[] = [line];
-    for (let k = 0; k < anc.sameSideCands.length; k++) {
-      const sc = anc.sameSideCands[k];
-      if (Math.abs(sc.d - line.d) >= 4) {
-        anchorSideCands.push(sc);
-        if (anchorSideCands.length >= 3) break;
-      }
-    }
-
-    // Map (anchor, opp, pMinus, pPlus) to canonical (top, bot, left, right)
-    // Verify tangent directions at tilt=0:
-    //   T: n=(0,-1) -> t=(1,0)  => P+=R, P-=L
-    //   B: n=(0,1)  -> t=(-1,0) => P+=L, P-=R
-    //   L: n=(-1,0) -> t=(0,-1) => P+=T, P-=B
-    //   R: n=(1,0)  -> t=(0,1)  => P+=B, P-=T
-    let topCands: ScoredSideLine[];
-    let botCands: ScoredSideLine[];
-    let leftCands: ScoredSideLine[];
-    let rightCands: ScoredSideLine[];
-    if (anc.side === 'T') {
-      topCands = anchorSideCands;
-      botCands = oppCands;
-      leftCands = pMinusCands;
-      rightCands = pPlusCands;
-    } else if (anc.side === 'B') {
-      topCands = oppCands;
-      botCands = anchorSideCands;
-      leftCands = pPlusCands;
-      rightCands = pMinusCands;
-    } else if (anc.side === 'L') {
-      topCands = pPlusCands;
-      botCands = pMinusCands;
-      leftCands = anchorSideCands;
-      rightCands = oppCands;
-    } else {
-      topCands = pMinusCands;
-      botCands = pPlusCands;
-      leftCands = oppCands;
-      rightCands = anchorSideCands;
-    }
-
-    const phoneAlignBonus = 0.09 * Math.max(0, 1 - Math.abs(line.tilt) / 0.35);
-    const tol = Math.max(6, anchorLen * 0.16);
-    const targetNegD = -uNeg;
-    const targetPosD = uPos;
-
-    evaluateQuadGrid(topCands, botCands, leftCands, rightCands, (lt, lb, ll, lr) => {
-      // Endpoint Continuity Bonus: rewards perpendicular edges that snap near the anchor's physical corners
-      const dPlus =
-        anc.side === 'T' ? lr.d : anc.side === 'B' ? ll.d : anc.side === 'L' ? lt.d : lb.d;
-      const dMinus =
-        anc.side === 'T' ? ll.d : anc.side === 'B' ? lr.d : anc.side === 'L' ? lb.d : lt.d;
-      const errPos = Math.abs(dPlus - targetPosD);
-      const errNeg = Math.abs(dMinus - targetNegD);
-      const contPos = errPos < tol ? 1 - errPos / tol : 0;
-      const contNeg = errNeg < tol ? 1 - errNeg / tol : 0;
-      return phoneAlignBonus + (contPos + contNeg) * 0.06;
-    });
-  }
-
-  // Stage 3B: Rotated-Sheet Fallback (20°-45° diagonal documents or steeply tilted locked frames)
-  // Only computes the 90-bin orientation histogram when Stage 3A did not achieve a strong lock!
-  let prevSteepTilt = false;
-  let prevPhiVal = 0;
-  if (prevCorners) {
-    const dx = (prevCorners[1].x - prevCorners[0].x) * w;
-    const dy = (prevCorners[1].y - prevCorners[0].y) * h;
-    if (Math.hypot(dx, dy) > 8) {
-      prevPhiVal = ((Math.atan2(dy, dx) % halfPi) + halfPi) % halfPi;
-      const tiltFromPhone = Math.min(prevPhiVal, halfPi - prevPhiVal);
-      if (tiltFromPhone > 0.28) prevSteepTilt = true;
-    }
-  }
-
-  if (bestScore < 1.95 || prevSteepTilt) {
-    const bins = 90;
-    const hist = new Float32Array(bins);
-    for (let y = 4; y < h - 4; y += 2) {
-      const row = y * w;
-      for (let x = 4; x < w - 4; x += 2) {
-        const i = row + x;
-        if (
-          useMask &&
-          !paperMask[i - 2] &&
-          !paperMask[i + 2] &&
-          !paperMask[i - 2 * w] &&
-          !paperMask[i + 2 * w]
-        ) {
-          continue;
-        }
-        const gx =
-          bgL[i + 2 - 2 * w] +
-          bgL[i + 2 - w] * 2 +
-          bgL[i + 2] * 3 +
-          bgL[i + 2 + w] * 2 +
-          bgL[i + 2 + 2 * w] -
-          (bgL[i - 2 - 2 * w] +
-            bgL[i - 2 - w] * 2 +
-            bgL[i - 2] * 3 +
-            bgL[i - 2 + w] * 2 +
-            bgL[i - 2 + 2 * w]);
-        const gy =
-          bgL[i + 2 * w - 2] +
-          bgL[i + 2 * w - 1] * 2 +
-          bgL[i + 2 * w] * 3 +
-          bgL[i + 2 * w + 1] * 2 +
-          bgL[i + 2 * w + 2] -
-          (bgL[i - 2 * w - 2] +
-            bgL[i - 2 * w - 1] * 2 +
-            bgL[i - 2 * w] * 3 +
-            bgL[i - 2 * w + 1] * 2 +
-            bgL[i - 2 * w + 2]);
-        const m = Math.hypot(gx, gy) * (1 / 9);
-        if (m < 4) continue;
-        const onOuterRim =
-          paperMask[i - 2] !== paperMask[i + 2] || paperMask[i - 2 * w] !== paperMask[i + 2 * w];
-        const sat = Math.min(1, (m - 3) / 14) * (onOuterRim ? 1.5 : 0.75);
-        let ang = Math.atan2(gy, gx);
-        ang = ((ang % halfPi) + halfPi) % halfPi;
-        const b = Math.min(bins - 1, Math.floor((ang / halfPi) * bins));
-        hist[b] += sat;
-      }
-    }
-
-    const smHist = new Float32Array(bins);
-    for (let b = 0; b < bins; b++) {
-      smHist[b] =
-        hist[(b + bins - 2) % bins] +
-        hist[(b + bins - 1) % bins] * 2 +
-        hist[b] * 3 +
-        hist[(b + 1) % bins] * 2 +
-        hist[(b + 2) % bins];
-    }
-    const refineBinAngle = (peakBin: number): number => {
-      let wSum = 0;
-      let offSum = 0;
-      for (let db = -3; db <= 3; db++) {
-        const wt = hist[(peakBin + db + bins) % bins];
-        wSum += wt;
-        offSum += db * wt;
-      }
-      const center = peakBin + 0.5 + (wSum > 0 ? offSum / wSum : 0);
-      return ((((center / bins) * halfPi) % halfPi) + halfPi) % halfPi;
-    };
-    const peakBins: number[] = [];
-    for (let p = 0; p < 2; p++) {
-      let bestB = -1;
-      for (let b = 0; b < bins; b++) {
-        if (peakBins.some((pb) => Math.min(Math.abs(b - pb), bins - Math.abs(b - pb)) < 5)) {
-          continue;
-        }
-        if (bestB < 0 || smHist[b] > smHist[bestB]) bestB = b;
-      }
-      if (bestB >= 0 && (p === 0 || smHist[bestB] > smHist[peakBins[0]] * 0.3)) {
-        peakBins.push(bestB);
-      }
-    }
-    const phis: number[] = peakBins.length > 0 ? peakBins.map(refineBinAngle) : [0];
-    if (prevSteepTilt) {
-      const alreadyNear = phis.some((p) => {
-        const d = Math.abs(p - prevPhiVal);
-        return Math.min(d, halfPi - d) < 0.07;
-      });
-      if (!alreadyNear) {
-        phis.unshift(prevPhiVal);
-        if (phis.length > 3) phis.pop();
-      }
-    }
-
-    for (let pi = 0; pi < phis.length; pi++) {
-      if (pi > 0 && bestScore >= 3.5) break;
-      const phi = phis[pi];
-      const u0x = Math.cos(phi);
-      const u0y = Math.sin(phi);
-      const u1x = -u0y;
-      const u1y = u0x;
-
-      let initSpanL = -w * 0.25;
-      let initSpanR = w * 0.25;
-      let initSpanT = -h * 0.28;
-      let initSpanB = h * 0.28;
-      if (maskPts.length >= 40) {
-        const proj0: number[] = [];
-        const proj1: number[] = [];
-        for (let i = 0; i < maskPts.length; i += 2) {
-          const dx = maskPts[i];
-          const dy = maskPts[i + 1];
-          proj0.push(dx * u0x + dy * u0y);
-          proj1.push(dx * u1x + dy * u1y);
-        }
-        proj0.sort((a, b) => a - b);
-        proj1.sort((a, b) => a - b);
-        const p10 = Math.floor(proj0.length * 0.1);
-        const p90 = Math.min(proj0.length - 1, Math.floor(proj0.length * 0.9));
-        initSpanL = Math.min(-w * 0.12, Math.max(-w * 0.4, proj0[p10] * 0.84));
-        initSpanR = Math.max(w * 0.12, Math.min(w * 0.4, proj0[p90] * 0.84));
-        initSpanT = Math.min(-h * 0.12, Math.max(-h * 0.4, proj1[p10] * 0.84));
-        initSpanB = Math.max(h * 0.12, Math.min(h * 0.4, proj1[p90] * 0.84));
-      }
-
-      const maxT = maxAxisDist(-u1x, -u1y);
-      const maxB = maxAxisDist(u1x, u1y);
-      const maxL = maxAxisDist(-u0x, -u0y);
-      const maxR = maxAxisDist(u0x, u0y);
-
-      const topP = scanSide(-u1x, -u1y, dMinAxis, maxT, initSpanL, initSpanR);
-      const botP = scanSide(u1x, u1y, dMinAxis, maxB, initSpanL, initSpanR);
-      const topAnchor =
-        topP.find((p) => p.surfaceStep >= 3 || p.creaseSupport >= 0.42) || topP[0];
-      const botAnchor =
-        botP.find((p) => p.surfaceStep >= 3 || p.creaseSupport >= 0.42) || botP[0];
-      const estTop = topAnchor ? -topAnchor.d * 0.92 : initSpanT;
-      const estBot = botAnchor ? botAnchor.d * 0.92 : initSpanB;
-
-      const leftP = scanSide(-u0x, -u0y, dMinAxis, maxL, estTop, estBot);
-      const rightP = scanSide(u0x, u0y, dMinAxis, maxR, estTop, estBot);
-
-      let finalTopP = topP;
-      let finalBotP = botP;
-      if (leftP[0] && rightP[0]) {
-        const estLeft = -leftP[0].d * 0.92;
-        const estRight = rightP[0].d * 0.92;
-        const spanDiff = Math.abs(estLeft - initSpanL) + Math.abs(estRight - initSpanR);
-        const topWeak = !topAnchor || (topAnchor.surfaceStep < 4 && topAnchor.creaseSupport < 0.45);
-        const botWeak = !botAnchor || (botAnchor.surfaceStep < 4 && botAnchor.creaseSupport < 0.45);
-        if (spanDiff > w * 0.12 || topWeak || botWeak) {
-          const refT = scanSide(-u1x, -u1y, dMinAxis, maxT, estLeft, estRight);
-          const refB = scanSide(u1x, u1y, dMinAxis, maxB, estLeft, estRight);
-          if (refT.length > 0) finalTopP = refT;
-          if (refB.length > 0) finalBotP = refB;
-        }
-      }
-
-      evaluateQuadGrid(finalTopP, finalBotP, leftP, rightP);
-    }
-  }
-
-  // Stage 5: Ultra-Fast Center-Seeded Region-Grow Backup (ONLY when projection confidence is low,
-  // e.g. extreme 35° perspective keystone where opposite sides converge sharply)
-  if (!bestQuad || bestScore < 1.35) {
-    const visited = new Uint8Array(n);
-    const queue = new Int32Array(n);
-    const startIdx = seedY * w + seedX;
-    let head = 0;
-    let tail = 0;
-    queue[tail++] = startIdx;
-    visited[startIdx] = 1;
-
-    while (head < tail) {
-      const cur = queue[head++];
-      const cx = cur % w;
-      const cy = (cur / w) | 0;
-      const curL = bgL[cur];
-
-      const tryGrow = (nIdx: number) => {
-        if (visited[nIdx]) return;
-        if (Math.abs(bgL[nIdx] - curL) > 5) return;
-        if (Math.abs(bgL[nIdx] - baseL) + Math.abs(bgC[nIdx] - baseC) > 28) return;
-        visited[nIdx] = 1;
-        queue[tail++] = nIdx;
-      };
-
-      if (cx > 1) tryGrow(cur - 1);
-      if (cx < w - 2) tryGrow(cur + 1);
-      if (cy > 1) tryGrow(cur - w);
-      if (cy < h - 2) tryGrow(cur + w);
-    }
-
-    if (tail >= n * 0.12 && tail <= n * 0.9) {
-      const boundary: [number, number][] = [];
-      for (let i = 0; i < tail; i++) {
-        const idx = queue[i];
-        const x = idx % w;
-        const y = (idx / w) | 0;
-        if (
-          x <= 2 ||
-          x >= w - 3 ||
-          y <= 2 ||
-          y >= h - 3 ||
-          !visited[idx - 1] ||
-          !visited[idx + 1] ||
-          !visited[idx - w] ||
-          !visited[idx + w]
-        ) {
-          boundary.push([x, y]);
-        }
-      }
-
-      if (boundary.length >= 24) {
-        const pickExtreme = (scorer: (x: number, y: number) => number): CornerPoint => {
-          const best: { s: number; x: number; y: number }[] = [];
-          for (let i = 0; i < boundary.length; i++) {
-            const [x, y] = boundary[i];
-            const s = scorer(x, y);
-            if (best.length < 5 || s > best[best.length - 1].s) {
-              best.push({ s, x, y });
-              best.sort((a, b) => b.s - a.s);
-              if (best.length > 5) best.pop();
-            }
-          }
-          const avgX = best.reduce((acc, p) => acc + p.x, 0) / best.length;
-          const avgY = best.reduce((acc, p) => acc + p.y, 0) / best.length;
-          return {
-            x: Math.max(0.005, Math.min(0.995, avgX / w)),
-            y: Math.max(0.005, Math.min(0.995, avgY / h)),
-          };
-        };
-
-        const cand = orderCornersTLTRBRBL([
-          pickExtreme((x, y) => -(x + y)),
-          pickExtreme((x, y) => x - y),
-          pickExtreme((x, y) => x + y),
-          pickExtreme((x, y) => y - x),
-        ]);
-
-        if (
-          isConvexQuad(cand) &&
-          hasValidQuadAngles(cand) &&
-          pointInQuadMargin(seed, cand) >= 0
-        ) {
-          const ar = quadArea(cand);
-          if (ar >= 0.12 && ar <= 0.92) {
-            // Verify real perimeter contrast on bgL so blank walls can never false-lock
-            let stepHits = 0;
-            let stepSamples = 0;
-            const qCx = (cand[0].x + cand[1].x + cand[2].x + cand[3].x) * 0.25 * w;
-            const qCy = (cand[0].y + cand[1].y + cand[2].y + cand[3].y) * 0.25 * h;
-            for (let side = 0; side < 4; side++) {
-              const p0 = cand[side];
-              const p1 = cand[(side + 1) % 4];
-              const x0 = p0.x * w;
-              const y0 = p0.y * h;
-              const x1 = p1.x * w;
-              const y1 = p1.y * h;
-              const len = Math.max(1, Math.hypot(x1 - x0, y1 - y0));
-              let nx = -(y1 - y0) / len;
-              let ny = (x1 - x0) / len;
-              if (nx * (qCx - (x0 + x1) * 0.5) + ny * (qCy - (y0 + y1) * 0.5) < 0) {
-                nx = -nx;
-                ny = -ny;
-              }
-              for (let s = 1; s <= 12; s++) {
-                const t = s / 13;
-                const px = x0 + (x1 - x0) * t;
-                const py = y0 + (y1 - y0) * t;
-                const inX = Math.round(px + nx * 3);
-                const inY = Math.round(py + ny * 3);
-                const outX = Math.round(px - nx * 4);
-                const outY = Math.round(py - ny * 4);
-                if (
-                  inX >= 0 &&
-                  inX < w &&
-                  inY >= 0 &&
-                  inY < h &&
-                  outX >= 0 &&
-                  outX < w &&
-                  outY >= 0 &&
-                  outY < h
-                ) {
-                  stepSamples++;
-                  const diff =
-                    Math.abs(bgL[inY * w + inX] - bgL[outY * w + outX]) +
-                    Math.abs(bgC[inY * w + inX] - bgC[outY * w + outX]);
-                  if (diff >= 10) stepHits++;
-                }
-              }
-            }
-            const edgeRatio = stepSamples > 0 ? stepHits / stepSamples : 0;
-            const backupScore = edgeRatio * 1.55 + computeInteriorPurity(cand) * 0.55;
-            if (edgeRatio >= 0.45 && backupScore > bestScore) {
-              bestScore = backupScore;
-              bestQuad = cand;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  if (!bestQuad) {
-    return { corners: DEFAULT_CORNERS, detected: false, confidence: 0, sharpness, glareRatio };
-  }
-
-  // Stage 6: Sub-Pixel ±3px Physical Edge Polish
-  // Snaps each of the 4 sides tightly onto the exact peak gradient / paper-on-paper shadow crease
-  // so no thin desk strip or underlying sheet border leaks into the warped scan!
-  const sampleBilinearF = (arr: Float32Array, px: number, py: number): number => {
-    const cx = Math.max(0, Math.min(w - 1.001, px));
-    const cy = Math.max(0, Math.min(h - 1.001, py));
-    const x0 = Math.floor(cx);
-    const y0 = Math.floor(cy);
-    const fx = cx - x0;
-    const fy = cy - y0;
-    const i00 = y0 * w + x0;
-    return (
-      arr[i00] * (1 - fx) * (1 - fy) +
-      arr[i00 + 1] * fx * (1 - fy) +
-      arr[i00 + w] * (1 - fx) * fy +
-      arr[i00 + w + 1] * fx * fy
-    );
-  };
-
-  const qCx = (bestQuad[0].x + bestQuad[1].x + bestQuad[2].x + bestQuad[3].x) * 0.25 * w;
-  const qCy = (bestQuad[0].y + bestQuad[1].y + bestQuad[2].y + bestQuad[3].y) * 0.25 * h;
-  const sideLines: Array<{ nx: number; ny: number; c: number }> = [];
-  for (let s = 0; s < 4; s++) {
-    const p0 = bestQuad[s];
-    const p1 = bestQuad[(s + 1) % 4];
-    const x0 = p0.x * w;
-    const y0 = p0.y * h;
-    const x1 = p1.x * w;
-    const y1 = p1.y * h;
-    const len = Math.max(1, Math.hypot(x1 - x0, y1 - y0));
-    let nx = -(y1 - y0) / len;
-    let ny = (x1 - x0) / len;
-    // Ensure (nx, ny) points OUTWARD from quad center
-    if (nx * ((x0 + x1) * 0.5 - qCx) + ny * ((y0 + y1) * 0.5 - qCy) < 0) {
-      nx = -nx;
-      ny = -ny;
-    }
-    const tx = -ny;
-    const ty = nx;
-    const baseC = nx * x0 + ny * y0;
-
-    let bestDelta = 0;
-    let bestEdgeVal = -1e9;
-    let bestSideDarkDrop = 0;
-    const SAMPLES = 21;
-    for (let dStep = -8; dStep <= 5; dStep++) {
-      const delta = dStep * 0.5;
-      let acc = 0;
-      let dropAcc = 0;
-      let cnt = 0;
-      for (let k = 0; k < SAMPLES; k++) {
-        const t = 0.08 + (0.84 * k) / (SAMPLES - 1);
-        const px = x0 + (x1 - x0) * t + nx * delta;
-        const py = y0 + (y1 - y0) * t + ny * delta;
-        if (px < 3 || px >= w - 3 || py < 3 || py >= h - 3) continue;
-        const gx = sampleBilinearF(gradX, px, py);
-        const gy = sampleBilinearF(gradY, px, py);
-        const gNorm = Math.abs(gx * nx + gy * ny);
-        const gTang = Math.abs(gx * tx + gy * ty);
-        const midL = sampleBilinearF(smL, px, py);
-        const inL = sampleBilinearF(smL, px - nx * 2.2, py - ny * 2.2);
-        const outL = sampleBilinearF(smL, px + nx * 2.2, py + ny * 2.2);
-        const valley = Math.max(0, Math.min(inL, outL) - midL);
-        const stepL = Math.max(0, inL - outL);
-
-        // Inward Paper-Edge Lock: when paper is brighter than desk/shadow,
-        // penalize standing outside on the dark shadow/desk lip (midL << inL) so the cut line
-        // stays cleanly inside the white paper edge rather than hugging the outer shadow border!
-        const darkLipPenalty = stepL > 10 ? Math.max(0, inL - midL - 4) * 0.62 : 0;
-        const local =
-          Math.max(0, gNorm - gTang * 0.42) +
-          valley * 1.1 +
-          stepL * 0.45 -
-          darkLipPenalty;
-        acc += Math.max(-12, Math.min(28, local));
-        dropAcc += stepL;
-        cnt++;
-      }
-      if (cnt >= 8) {
-        // Gentle anchor prior slightly favoring inward precision (delta <= 0) over outward spillover
-        const anchorPenalty = delta > 0 ? delta * 0.72 : -delta * 0.42;
-        const val = acc / cnt - anchorPenalty;
-        if (val > bestEdgeVal) {
-          bestEdgeVal = val;
-          bestDelta = delta;
-          bestSideDarkDrop = dropAcc / cnt;
-        }
-      }
-    }
-    // Subtle inward micro-inset (-0.45px in detection space) on high-contrast dark-desk borders
-    // to eliminate sub-pixel bilinear dark-bleed halos along the outer rim.
-    const inwardSafety = bestSideDarkDrop >= 16 ? -0.45 : 0;
-    sideLines.push({ nx, ny, c: baseC + bestDelta + inwardSafety });
-  }
-
-  const intersectSide = (
-    a: { nx: number; ny: number; c: number },
-    b: { nx: number; ny: number; c: number }
-  ): CornerPoint | null => {
-    const det = a.nx * b.ny - a.ny * b.nx;
-    if (Math.abs(det) < 1e-4) return null;
-    const ix = (a.c * b.ny - a.ny * b.c) / det;
-    const iy = (a.nx * b.c - a.c * b.nx) / det;
-    if (!Number.isFinite(ix) || !Number.isFinite(iy)) return null;
-    return {
-      x: Math.max(0.002, Math.min(0.998, ix / w)),
-      y: Math.max(0.002, Math.min(0.998, iy / h)),
-    };
-  };
-
-  // Sides: 0=top(TL->TR), 1=right(TR->BR), 2=bottom(BR->BL), 3=left(BL->TL)
-  const pTL = intersectSide(sideLines[0], sideLines[3]);
-  const pTR = intersectSide(sideLines[0], sideLines[1]);
-  const pBR = intersectSide(sideLines[2], sideLines[1]);
-  const pBL = intersectSide(sideLines[2], sideLines[3]);
-  if (pTL && pTR && pBR && pBL) {
-    const polished: [CornerPoint, CornerPoint, CornerPoint, CornerPoint] = [pTL, pTR, pBR, pBL];
-    const maxShift = Math.max(
-      Math.hypot(pTL.x - bestQuad[0].x, pTL.y - bestQuad[0].y),
-      Math.hypot(pTR.x - bestQuad[1].x, pTR.y - bestQuad[1].y),
-      Math.hypot(pBR.x - bestQuad[2].x, pBR.y - bestQuad[2].y),
-      Math.hypot(pBL.x - bestQuad[3].x, pBL.y - bestQuad[3].y)
-    );
-    if (
-      maxShift <= 0.035 &&
-      isConvexQuad(polished) &&
-      hasValidQuadAngles(polished) &&
-      quadArea(polished) >= 0.1
-    ) {
-      bestQuad = polished;
-    }
-  }
-
+): CornerDetectionResult {
+  const { result } = detectDocumentCornersWithFrame(source, scratchCanvas, options);
   return {
-    corners: bestQuad,
-    detected: true,
-    confidence: Math.min(0.99, Math.max(0.55, bestScore / 3.2)),
-    sharpness,
-    glareRatio,
+    corners: result.corners,
+    detected: result.detected,
+    confidence: result.confidence,
+    sharpness: result.sharpness,
+    glareRatio: result.glareRatio,
+    documentScore: result.documentScore,
+    detectionMode: result.detectionMode,
+    winnerSource: result.winnerSource,
+    quality: result.quality,
+    processingMs: result.processingMs,
   };
 }
 
 export async function detectDocumentCornersFromDataUrl(
   dataUrl: string,
-  options?: { plasticSleeve?: boolean; prevCorners?: [CornerPoint, CornerPoint, CornerPoint, CornerPoint] }
+  options?: {
+    plasticSleeve?: boolean;
+    prevCorners?: [CornerPoint, CornerPoint, CornerPoint, CornerPoint];
+    detectionMode?: ScanDetectionMode;
+    flags?: Partial<ScannerPipelineFlags>;
+  }
 ): Promise<CornerDetectionResult> {
   const img = await loadImageFromUrl(dataUrl);
   return detectDocumentCornersFromSource(img, undefined, {
     maxSide: 440,
     plasticSleeve: options?.plasticSleeve,
     prevCorners: options?.prevCorners,
+    detectionMode: options?.detectionMode,
+    flags: options?.flags,
   });
 }
 
 /**
- * Post-Shutter High-Res Corner Refinement (640px):
- * Takes the rough 220px live-viewfinder corners (or manual draft corners) and re-locks all 4 edges
- * directly onto the actual captured high-res photograph, eliminating shutter hand-shake & 220px rounding drift!
+ * Post-Shutter High-Res 2D Trimmed-RANSAC Corner Refinement (640px):
+ * Refits BOTH exact offset AND slope of all 4 sides directly on the captured high-res photo
+ * while rejecting occluded/glare edge segments and snapping cleanly onto Shi-Tomasi corners!
  */
 export async function refineDocumentCornersHighRes(
   dataUrl: string,
   initialCorners: [CornerPoint, CornerPoint, CornerPoint, CornerPoint],
-  options?: { plasticSleeve?: boolean; maxSearchPct?: number }
+  options?: {
+    plasticSleeve?: boolean;
+    maxSearchPct?: number;
+    detectionMode?: ScanDetectionMode;
+  }
 ): Promise<[CornerPoint, CornerPoint, CornerPoint, CornerPoint]> {
   try {
     const img = await loadImageFromUrl(dataUrl);
@@ -2039,225 +423,19 @@ export async function refineDocumentCornersHighRes(
     const w = Math.max(96, Math.round(img.width * scale));
     const h = Math.max(96, Math.round(img.height * scale));
 
-    const canvas = document.createElement('canvas');
+    const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return initialCorners;
     ctx.drawImage(img, 0, 0, w, h);
     const { data } = ctx.getImageData(0, 0, w, h);
-    const n = w * h;
 
-    const luma = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const p = i * 4;
-      luma[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-    }
-
-    // Light 3x3 smooth + Sobel gradient
-    const smL = new Float32Array(n);
-    const gradX = new Float32Array(n);
-    const gradY = new Float32Array(n);
-    for (let y = 1; y < h - 1; y++) {
-      const row = y * w;
-      for (let x = 1; x < w - 1; x++) {
-        const i = row + x;
-        smL[i] =
-          (luma[i - w - 1] +
-            luma[i - w] * 2 +
-            luma[i - w + 1] +
-            luma[i - 1] * 2 +
-            luma[i] * 4 +
-            luma[i + 1] * 2 +
-            luma[i + w - 1] +
-            luma[i + w] * 2 +
-            luma[i + w + 1]) *
-          0.0625;
-      }
-    }
-    for (let y = 1; y < h - 1; y++) {
-      const row = y * w;
-      for (let x = 1; x < w - 1; x++) {
-        const i = row + x;
-        gradX[i] =
-          (smL[i - w + 1] +
-            smL[i + 1] * 2 +
-            smL[i + w + 1] -
-            (smL[i - w - 1] + smL[i - 1] * 2 + smL[i + w - 1])) *
-          0.25;
-        gradY[i] =
-          (smL[i + w - 1] +
-            smL[i + w] * 2 +
-            smL[i + w + 1] -
-            (smL[i - w - 1] + smL[i - w] * 2 + smL[i - w + 1])) *
-          0.25;
-      }
-    }
-
-    const sampleF = (arr: Float32Array, px: number, py: number): number => {
-      const cx = Math.max(0, Math.min(w - 1.001, px));
-      const cy = Math.max(0, Math.min(h - 1.001, py));
-      const x0 = Math.floor(cx);
-      const y0 = Math.floor(cy);
-      const fx = cx - x0;
-      const fy = cy - y0;
-      const i00 = y0 * w + x0;
-      return (
-        arr[i00] * (1 - fx) * (1 - fy) +
-        arr[i00 + 1] * fx * (1 - fy) +
-        arr[i00 + w] * (1 - fx) * fy +
-        arr[i00 + w + 1] * fx * fy
-      );
-    };
-
-    // Estimate interior paper brightness inside the initial quad
-    const interiorSamples: number[] = [];
-    for (let gy = 1; gy <= 5; gy++) {
-      const v = 0.14 + (gy / 6) * 0.72;
-      for (let gx = 1; gx <= 5; gx++) {
-        const u = 0.14 + (gx / 6) * 0.72;
-        const px =
-          ((1 - u) * (1 - v) * initialCorners[0].x +
-            u * (1 - v) * initialCorners[1].x +
-            u * v * initialCorners[2].x +
-            (1 - u) * v * initialCorners[3].x) *
-          w;
-        const py =
-          ((1 - u) * (1 - v) * initialCorners[0].y +
-            u * (1 - v) * initialCorners[1].y +
-            u * v * initialCorners[2].y +
-            (1 - u) * v * initialCorners[3].y) *
-          h;
-        interiorSamples.push(sampleF(smL, px, py));
-      }
-    }
-    interiorSamples.sort((a, b) => a - b);
-    const paperRefL = interiorSamples[Math.floor(interiorSamples.length * 0.75)] || 200;
-
-    const qCx =
-      (initialCorners[0].x + initialCorners[1].x + initialCorners[2].x + initialCorners[3].x) *
-      0.25 *
-      w;
-    const qCy =
-      (initialCorners[0].y + initialCorners[1].y + initialCorners[2].y + initialCorners[3].y) *
-      0.25 *
-      h;
-
-    const maxSearchPx = Math.max(6, Math.round(Math.min(w, h) * (options?.maxSearchPct ?? 0.042)));
-    const sideLines: Array<{ nx: number; ny: number; c: number }> = [];
-
-    for (let s = 0; s < 4; s++) {
-      const p0 = initialCorners[s];
-      const p1 = initialCorners[(s + 1) % 4];
-      const x0 = p0.x * w;
-      const y0 = p0.y * h;
-      const x1 = p1.x * w;
-      const y1 = p1.y * h;
-      const len = Math.max(1, Math.hypot(x1 - x0, y1 - y0));
-      let nx = -(y1 - y0) / len;
-      let ny = (x1 - x0) / len;
-      // Outward normal
-      if (nx * ((x0 + x1) * 0.5 - qCx) + ny * ((y0 + y1) * 0.5 - qCy) < 0) {
-        nx = -nx;
-        ny = -ny;
-      }
-      const tx = -ny;
-      const ty = nx;
-      const baseC = nx * x0 + ny * y0;
-
-      let bestDelta = 0;
-      let bestScore = -1e9;
-      let bestDarkDrop = 0;
-      const SAMPLES = 27;
-
-      // Search more generously inward (-maxSearchPx) than outward (+maxSearchPx * 0.7)
-      const minD = -maxSearchPx;
-      const maxD = Math.round(maxSearchPx * 0.7);
-      for (let delta = minD; delta <= maxD; delta += 0.75) {
-        let acc = 0;
-        let dropAcc = 0;
-        let cnt = 0;
-        for (let k = 0; k < SAMPLES; k++) {
-          const t = 0.07 + (0.86 * k) / (SAMPLES - 1);
-          const px = x0 + (x1 - x0) * t + nx * delta;
-          const py = y0 + (y1 - y0) * t + ny * delta;
-          if (px < 4 || px >= w - 4 || py < 4 || py >= h - 4) continue;
-          const gx = sampleF(gradX, px, py);
-          const gy = sampleF(gradY, px, py);
-          const gNorm = Math.abs(gx * nx + gy * ny);
-          const gTang = Math.abs(gx * tx + gy * ty);
-          const midL = sampleF(smL, px, py);
-          const inL = sampleF(smL, px - nx * 3.0, py - ny * 3.0);
-          const outL = sampleF(smL, px + nx * 3.0, py + ny * 3.0);
-
-          // Reject glare-blown lines in plastic-sleeve mode
-          if (options?.plasticSleeve && midL > 246 && outL > 236) continue;
-
-          const valley = Math.max(0, Math.min(inL, outL) - midL);
-          const stepL = Math.max(0, inL - outL);
-          const inPaperMatch = Math.max(0, 1 - Math.abs(inL - paperRefL) / 55);
-          const darkLipPenalty = stepL > 10 ? Math.max(0, inL - midL - 4) * 0.65 : 0;
-          const local =
-            (Math.max(0, gNorm - gTang * 0.45) + valley * 1.1 + stepL * 0.42) *
-              (0.45 + 0.55 * inPaperMatch) -
-            darkLipPenalty;
-          acc += Math.max(-12, Math.min(32, local));
-          dropAcc += stepL;
-          cnt++;
-        }
-        if (cnt >= 10) {
-          const prior = delta > 0 ? delta * 0.32 : -delta * 0.16;
-          const score = acc / cnt - prior;
-          if (score > bestScore) {
-            bestScore = score;
-            bestDelta = delta;
-            bestDarkDrop = dropAcc / cnt;
-          }
-        }
-      }
-
-      // Clean inward safety shave on high-contrast dark desk edges (~0.18% inward)
-      const safetyInset = bestDarkDrop >= 16 ? -Math.max(1.0, Math.min(w, h) * 0.0022) : 0;
-      sideLines.push({ nx, ny, c: baseC + bestDelta + safetyInset });
-    }
-
-    const intersect = (
-      a: { nx: number; ny: number; c: number },
-      b: { nx: number; ny: number; c: number }
-    ): CornerPoint | null => {
-      const det = a.nx * b.ny - a.ny * b.nx;
-      if (Math.abs(det) < 1e-4) return null;
-      const ix = (a.c * b.ny - a.ny * b.c) / det;
-      const iy = (a.nx * b.c - a.c * b.nx) / det;
-      if (!Number.isFinite(ix) || !Number.isFinite(iy)) return null;
-      return {
-        x: Math.max(0.002, Math.min(0.998, ix / w)),
-        y: Math.max(0.002, Math.min(0.998, iy / h)),
-      };
-    };
-
-    const pTL = intersect(sideLines[0], sideLines[3]);
-    const pTR = intersect(sideLines[0], sideLines[1]);
-    const pBR = intersect(sideLines[2], sideLines[1]);
-    const pBL = intersect(sideLines[2], sideLines[3]);
-    if (pTL && pTR && pBR && pBL) {
-      const refined: [CornerPoint, CornerPoint, CornerPoint, CornerPoint] = [pTL, pTR, pBR, pBL];
-      const maxShift = Math.max(
-        Math.hypot(pTL.x - initialCorners[0].x, pTL.y - initialCorners[0].y),
-        Math.hypot(pTR.x - initialCorners[1].x, pTR.y - initialCorners[1].y),
-        Math.hypot(pBR.x - initialCorners[2].x, pBR.y - initialCorners[2].y),
-        Math.hypot(pBL.x - initialCorners[3].x, pBL.y - initialCorners[3].y)
-      );
-      if (
-        maxShift <= 0.055 &&
-        isConvexQuad(refined) &&
-        hasValidQuadAngles(refined) &&
-        quadArea(refined) >= 0.08
-      ) {
-        return refined;
-      }
-    }
-    return initialCorners;
+    return refineQuadCornersInRgba(data, w, h, initialCorners, {
+      detectionMode: options?.detectionMode ?? "document",
+      plasticSleeve: options?.plasticSleeve,
+      maxSearchPct: options?.maxSearchPct ?? 0.04,
+    });
   } catch {
     return initialCorners;
   }
@@ -2328,61 +506,6 @@ export const SCAN_ASPECT_PRESETS: ScanAspectPresetMeta[] = [
   { id: 'square', label: 'Vuông 1:1', sizeHint: '1 : 1', shortOverLong: 1 },
 ];
 
-// Solve 8x8 linear system A * h = b for planar homography (dest -> src)
-function solveLinearSystem(A: number[][], b: number[]): number[] {
-  const n = b.length;
-  const M = A.map((row, i) => [...row, b[i]]);
-
-  for (let col = 0; col < n; col++) {
-    let maxRow = col;
-    for (let row = col + 1; row < n; row++) {
-      if (Math.abs(M[row][col]) > Math.abs(M[maxRow][col])) {
-        maxRow = row;
-      }
-    }
-    const tmp = M[col];
-    M[col] = M[maxRow];
-    M[maxRow] = tmp;
-
-    const pivot = M[col][col];
-    if (Math.abs(pivot) < 1e-12) continue;
-
-    for (let j = col; j <= n; j++) {
-      M[col][j] /= pivot;
-    }
-
-    for (let row = 0; row < n; row++) {
-      if (row === col) continue;
-      const factor = M[row][col];
-      for (let j = col; j <= n; j++) {
-        M[row][j] -= factor * M[col][j];
-      }
-    }
-  }
-
-  return M.map((row) => (Number.isFinite(row[n]) ? row[n] : 0));
-}
-
-function computeHomography(
-  dstPts: [number, number][],
-  srcPts: [number, number][]
-): number[] {
-  const A: number[][] = [];
-  const b: number[] = [];
-
-  for (let i = 0; i < 4; i++) {
-    const [dx, dy] = dstPts[i];
-    const [sx, sy] = srcPts[i];
-    A.push([dx, dy, 1, 0, 0, 0, -dx * sx, -dy * sx]);
-    b.push(sx);
-    A.push([0, 0, 0, dx, dy, 1, -dx * sy, -dy * sy]);
-    b.push(sy);
-  }
-
-  const h = solveLinearSystem(A, b);
-  return [...h, 1];
-}
-
 function isFullFrameCorners(corners: [CornerPoint, CornerPoint, CornerPoint, CornerPoint]): boolean {
   const eps = 0.008;
   return (
@@ -2395,16 +518,6 @@ function isFullFrameCorners(corners: [CornerPoint, CornerPoint, CornerPoint, Cor
     Math.abs(corners[3].x) < eps &&
     Math.abs(corners[3].y - 1) < eps
   );
-}
-
-/**
- * Catmull-Rom cubic kernel for razor-sharp perspective warping (eliminates bilinear blur on fine text).
- */
-function cubicWeight(t: number): number {
-  const a = Math.abs(t);
-  if (a <= 1) return (1.5 * a - 2.5) * a * a + 1;
-  if (a < 2) return ((-0.5 * a + 2.5) * a - 4) * a + 2;
-  return 0;
 }
 
 /**
@@ -2661,6 +774,13 @@ function applyDocumentFilter(
   const data = imageData.data;
   const w = imageData.width;
   const h = imageData.height;
+
+  // Dispatch specialized pro CV enhancement filters (CLAHE, Sauvola Adaptive Threshold,
+  // Bilateral Denoise, Shadow Removal, Enhanced Color, Screen Enhance) via ./scanner/imageEnhancer.ts
+  if (applyProCvFilterRgba(data, w, h, filter, brightness, contrast)) {
+    return imageData;
+  }
+
   const invW = 1 / Math.max(1, w);
   const invH = 1 / Math.max(1, h);
 
@@ -3352,76 +1472,7 @@ function applyEraseStrokesToCanvas(
   }
 }
 
-/**
- * Estimates true physical W/H aspect ratio of a perspective-foreshortened planar rectangle
- * (Zhang / White-Seitz principal-point formula) with safe fallback to side-length ratio.
- */
-function estimatePerspectiveRectAspect(
-  srcPts: [number, number][],
-  imgW: number,
-  imgH: number
-): number {
-  const topW = Math.hypot(srcPts[1][0] - srcPts[0][0], srcPts[1][1] - srcPts[0][1]);
-  const botW = Math.hypot(srcPts[2][0] - srcPts[3][0], srcPts[2][1] - srcPts[3][1]);
-  const leftH = Math.hypot(srcPts[3][0] - srcPts[0][0], srcPts[3][1] - srcPts[0][1]);
-  const rightH = Math.hypot(srcPts[2][0] - srcPts[1][0], srcPts[2][1] - srcPts[1][1]);
-  const avgW = (topW + botW) * 0.5;
-  const avgH = (leftH + rightH) * 0.5;
-  const naiveAspect = avgW / Math.max(1, avgH);
-
-  // Use principal point at image center (u0, v0)
-  const u0 = imgW * 0.5;
-  const v0 = imgH * 0.5;
-  const m1x = srcPts[0][0] - u0;
-  const m1y = srcPts[0][1] - v0;
-  const m2x = srcPts[1][0] - u0;
-  const m2y = srcPts[1][1] - v0;
-  const m4x = srcPts[2][0] - u0;
-  const m4y = srcPts[2][1] - v0;
-  const m3x = srcPts[3][0] - u0;
-  const m3y = srcPts[3][1] - v0;
-
-  // Cross products for projective depth ratios k2, k3
-  const detBase = (m2x - m4x) * (m3y - m4y) - (m2y - m4y) * (m3x - m4x);
-  if (Math.abs(detBase) < 1e-3) return naiveAspect;
-
-  const k2 = ((m1x - m4x) * (m3y - m4y) - (m1y - m4y) * (m3x - m4x)) / detBase;
-  const k3 = ((m2x - m4x) * (m1y - m4y) - (m2y - m4y) * (m1x - m4x)) / detBase;
-  if (!Number.isFinite(k2) || !Number.isFinite(k3) || Math.abs(k2 - 1) + Math.abs(k3 - 1) < 0.04) {
-    return naiveAspect;
-  }
-
-  const numF =
-    -(
-      (k2 * m2x - m1x) * (k3 * m3x - m1x) +
-      (k2 * m2y - m1y) * (k3 * m3y - m1y)
-    );
-  const denF = (k2 - 1) * (k3 - 1);
-  if (Math.abs(denF) < 1e-5) return naiveAspect;
-  const fSq = numF / denF;
-  const minF = Math.min(imgW, imgH) * 0.45;
-  const maxF = Math.max(imgW, imgH) * 3.2;
-  if (!Number.isFinite(fSq) || fSq < minF * minF || fSq > maxF * maxF) {
-    return naiveAspect;
-  }
-
-  const wSq =
-    (k2 * m2x - m1x) ** 2 + (k2 * m2y - m1y) ** 2 + (k2 - 1) ** 2 * fSq;
-  const hSq =
-    (k3 * m3x - m1x) ** 2 + (k3 * m3y - m1y) ** 2 + (k3 - 1) ** 2 * fSq;
-  if (wSq <= 1 || hSq <= 1) return naiveAspect;
-
-  const estAspect = Math.sqrt(wSq / hSq);
-  // Sanity-guard against extreme noise: stay within [0.72x .. 1.38x] of naive ratio
-  if (
-    !Number.isFinite(estAspect) ||
-    estAspect < naiveAspect * 0.72 ||
-    estAspect > naiveAspect * 1.38
-  ) {
-    return naiveAspect;
-  }
-  return estAspect;
-}
+// Perspective aspect estimation lives in ./scanner/geometry.ts (estimateTrueRectAspect)
 
 /**
  * Post-Warp Smart Border Rim Trimmer + Smart Curved Edge-Bleed Cleanup:
@@ -3690,6 +1741,8 @@ export async function processScanPage(options: {
   eraseStrokes?: ScanEraseStroke[];
   autoTrimBorder?: boolean; // default true — smart post-warp foreign rim trim + curved edge cleanup
   aspectPreset?: ScanAspectPreset; // default 'auto' (perspective-corrected ratio) or any of 12 named paper sizes
+  detectionMode?: ScanDetectionMode; // 'document' vs 'screen' (protects dark slide/bezel borders)
+  autoDenoise?: boolean; // optional bilateral edge-preserving denoising before filtering/sharpening
   maxDimension?: number;
 }): Promise<{ dataUrl: string; width: number; height: number }> {
   const {
@@ -3705,6 +1758,8 @@ export async function processScanPage(options: {
     eraseStrokes,
     autoTrimBorder = true,
     aspectPreset = 'auto',
+    detectionMode = 'document',
+    autoDenoise = false,
     maxDimension = 2800,
   } = options;
 
@@ -3730,171 +1785,56 @@ export async function processScanPage(options: {
   if (fullFrame) {
     warpedCanvas = srcCanvas;
   } else {
-    const srcPts: [number, number][] = corners.map((p) => [p.x * srcW, p.y * srcH]);
-    const topW = Math.hypot(srcPts[1][0] - srcPts[0][0], srcPts[1][1] - srcPts[0][1]);
-    const botW = Math.hypot(srcPts[2][0] - srcPts[3][0], srcPts[2][1] - srcPts[3][1]);
-    const leftH = Math.hypot(srcPts[3][0] - srcPts[0][0], srcPts[3][1] - srcPts[0][1]);
-    const rightH = Math.hypot(srcPts[2][0] - srcPts[1][0], srcPts[2][1] - srcPts[1][1]);
-
-    let outW = Math.max(120, Math.round(Math.max(topW, botW)));
-    let outH = Math.max(120, Math.round(Math.max(leftH, rightH)));
-
-    // Perspective-Corrected Aspect Ratio OR Explicit Paper/Card Preset (13 diverse document types!)
-    const presetMeta = SCAN_ASPECT_PRESETS.find((p) => p.id === aspectPreset);
-    const estAspect = estimatePerspectiveRectAspect(srcPts, srcW, srcH);
-    let targetAspect = estAspect;
-    if (presetMeta && presetMeta.shortOverLong !== null) {
-      const isLandscape = estAspect > 1.04;
-      targetAspect = isLandscape ? 1 / presetMeta.shortOverLong : presetMeta.shortOverLong;
-    }
-    const maxEdgeRaw = Math.max(outW, outH);
-    if (targetAspect >= 1) {
-      outW = Math.max(120, Math.round(maxEdgeRaw));
-      outH = Math.max(120, Math.round(maxEdgeRaw / targetAspect));
-    } else {
-      outH = Math.max(120, Math.round(maxEdgeRaw));
-      outW = Math.max(120, Math.round(maxEdgeRaw * targetAspect));
-    }
-
-    const rawLong = Math.max(outW, outH);
-
-    // Upscale distant/small crops via Catmull-Rom bicubic (up to 2.2x, target >= 1800px long side)
-    // so Vietnamese diacritics stay razor sharp instead of blurry when cropped from medium distance!
-    const minTargetLong = maxDimension > 800 ? Math.min(maxDimension, 1800) : 0;
-    let outScale = Math.min(1, maxDimension / rawLong);
-    if (minTargetLong > 0 && rawLong < minTargetLong) {
-      outScale = Math.min(2.2, minTargetLong / rawLong);
-    }
-    outW = Math.max(120, Math.round(outW * outScale));
-    outH = Math.max(120, Math.round(outH * outScale));
-
-    const dstPts: [number, number][] = [
-      [0, 0],
-      [outW - 1, 0],
-      [outW - 1, outH - 1],
-      [0, outH - 1],
-    ];
-
-    const H = computeHomography(dstPts, srcPts);
     const srcData = srcCtx.getImageData(0, 0, srcW, srcH).data;
+    const warped = warpPerspectiveRgba(srcData, srcW, srcH, {
+      corners,
+      aspectPreset,
+      detectionMode,
+      maxDimension,
+      useBicubic: maxDimension > 300,
+    });
 
     warpedCanvas = document.createElement('canvas');
-    warpedCanvas.width = outW;
-    warpedCanvas.height = outH;
+    warpedCanvas.width = warped.width;
+    warpedCanvas.height = warped.height;
     const warpCtx = warpedCanvas.getContext('2d');
     if (!warpCtx) throw new Error('Canvas context unavailable');
-    const dstImgData = warpCtx.createImageData(outW, outH);
-    const dstData = dstImgData.data;
-
-    // Use Catmull-Rom Bicubic interpolation for final high-res scans (crisp text!), bilinear for tiny thumbs
-    const useBicubic = maxDimension > 300;
-    const wx = new Float32Array(4);
-    const wy = new Float32Array(4);
-
-    for (let y = 0; y < outH; y++) {
-      for (let x = 0; x < outW; x++) {
-        const denom = H[6] * x + H[7] * y + H[8];
-        const dstIdx = (y * outW + x) * 4;
-        if (Math.abs(denom) < 1e-6 || !Number.isFinite(denom)) {
-          dstData[dstIdx] = 255;
-          dstData[dstIdx + 1] = 255;
-          dstData[dstIdx + 2] = 255;
-          dstData[dstIdx + 3] = 255;
-          continue;
-        }
-        const sx = (H[0] * x + H[1] * y + H[2]) / denom;
-        const sy = (H[3] * x + H[4] * y + H[5]) / denom;
-
-        const x0 = Math.floor(sx);
-        const y0 = Math.floor(sy);
-
-        if (useBicubic && x0 >= 1 && x0 < srcW - 2 && y0 >= 1 && y0 < srcH - 2) {
-          const fx = sx - x0;
-          const fy = sy - y0;
-          wx[0] = cubicWeight(fx + 1);
-          wx[1] = cubicWeight(fx);
-          wx[2] = cubicWeight(1 - fx);
-          wx[3] = cubicWeight(2 - fx);
-          wy[0] = cubicWeight(fy + 1);
-          wy[1] = cubicWeight(fy);
-          wy[2] = cubicWeight(1 - fy);
-          wy[3] = cubicWeight(2 - fy);
-
-          let rr = 0;
-          let gg = 0;
-          let bb = 0;
-          for (let j = 0; j < 4; j++) {
-            const rowBase = ((y0 + j - 1) * srcW + (x0 - 1)) * 4;
-            const wyj = wy[j];
-            for (let i = 0; i < 4; i++) {
-              const wt = wx[i] * wyj;
-              const idx = rowBase + i * 4;
-              rr += srcData[idx] * wt;
-              gg += srcData[idx + 1] * wt;
-              bb += srcData[idx + 2] * wt;
-            }
-          }
-          dstData[dstIdx] = clampByte(rr);
-          dstData[dstIdx + 1] = clampByte(gg);
-          dstData[dstIdx + 2] = clampByte(bb);
-          dstData[dstIdx + 3] = 255;
-        } else if (x0 >= 0 && x0 < srcW - 1 && y0 >= 0 && y0 < srcH - 1) {
-          const fx = sx - x0;
-          const fy = sy - y0;
-          const i00 = (y0 * srcW + x0) * 4;
-          const i10 = i00 + 4;
-          const i01 = i00 + srcW * 4;
-          const i11 = i01 + 4;
-
-          const w00 = (1 - fx) * (1 - fy);
-          const w10 = fx * (1 - fy);
-          const w01 = (1 - fx) * fy;
-          const w11 = fx * fy;
-
-          dstData[dstIdx] =
-            srcData[i00] * w00 + srcData[i10] * w10 + srcData[i01] * w01 + srcData[i11] * w11;
-          dstData[dstIdx + 1] =
-            srcData[i00 + 1] * w00 +
-            srcData[i10 + 1] * w10 +
-            srcData[i01 + 1] * w01 +
-            srcData[i11 + 1] * w11;
-          dstData[dstIdx + 2] =
-            srcData[i00 + 2] * w00 +
-            srcData[i10 + 2] * w10 +
-            srcData[i01 + 2] * w01 +
-            srcData[i11 + 2] * w11;
-          dstData[dstIdx + 3] = 255;
-        } else {
-          dstData[dstIdx] = 255;
-          dstData[dstIdx + 1] = 255;
-          dstData[dstIdx + 2] = 255;
-          dstData[dstIdx + 3] = 255;
-        }
-      }
-    }
-
+    const dstImgData = warpCtx.createImageData(warped.width, warped.height);
+    dstImgData.data.set(warped.data);
     warpCtx.putImageData(dstImgData, 0, 0);
 
     // Post-Warp Smart Foreign Border Trimmer + Curved Edge-Bleed Cleanup
-    if (autoTrimBorder && maxDimension > 300) {
+    // Disabled automatically in Screen Mode so dark-theme presentation slides never get trimmed!
+    if (autoTrimBorder && detectionMode !== 'screen' && filter !== 'screen-enhance' && maxDimension > 300) {
       warpedCanvas = trimAndCleanPostWarpBorders(warpedCanvas);
     }
   }
 
-  // Apply natural document filter + dual-scale luminance text sharpening (extra clarity for anti-glare sleeve!)
+  // Apply optional edge-preserving denoise + document/screen filter + dual-scale luminance text sharpening
   const sharpenFactor =
     maxDimension <= 300
       ? 0
       : filter === 'original'
       ? Math.max(0, (sharpness - 20) / 80) * 0.92
+      : filter === 'denoise'
+      ? (sharpness / 100) * 0.55
       : filter === 'anti-glare'
       ? (sharpness / 100) * 1.72
       : (sharpness / 100) * 1.48;
 
-  if (filter !== 'original' || brightness !== 0 || contrast !== 0 || sharpenFactor > 0.02) {
+  if (
+    autoDenoise ||
+    filter !== 'original' ||
+    brightness !== 0 ||
+    contrast !== 0 ||
+    sharpenFactor > 0.02
+  ) {
     const ctx = warpedCanvas.getContext('2d', { willReadFrequently: true });
     if (ctx) {
       const imgData = ctx.getImageData(0, 0, warpedCanvas.width, warpedCanvas.height);
+      if (autoDenoise && filter !== 'denoise' && maxDimension > 300) {
+        applyEdgePreservingDenoise(imgData.data, imgData.width, imgData.height, 0.55);
+      }
       if (filter !== 'original' || brightness !== 0 || contrast !== 0) {
         applyDocumentFilter(imgData, filter, brightness, contrast, inkLayer);
       }
