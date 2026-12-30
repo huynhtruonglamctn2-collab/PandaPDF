@@ -23,6 +23,8 @@ export interface ScannerPipelineFlags {
   enableSubpixelCornerRefinement: boolean;
   /** Temporal One-Euro / velocity-aware stabilization + outlier rejection */
   enableTemporalTracking: boolean;
+  /** Overlapping paper-stack isolation (crease barrier, internal crossing penalty & text-angle lock) */
+  enableTopSheetStackIsolation: boolean;
   /** Optional edge-preserving bilateral denoising before enhancement */
   enableAutoDenoise: boolean;
 }
@@ -35,6 +37,7 @@ export const DEFAULT_SCANNER_FLAGS: ScannerPipelineFlags = {
   enableCornerFeatureScoring: true,
   enableSubpixelCornerRefinement: true,
   enableTemporalTracking: true,
+  enableTopSheetStackIsolation: true,
   enableAutoDenoise: false,
 };
 

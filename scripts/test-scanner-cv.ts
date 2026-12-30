@@ -253,6 +253,7 @@ function compositeQuadIntoScene(
 
   const bezel = options?.bezelPx ?? 0;
   const bCol = options?.bezelRgb ?? [18, 20, 24];
+  const shadowPx = options?.dropShadowPx ?? 0;
 
   for (let y = minY; y <= maxY; y++) {
     for (let x = minX; x <= maxX; x++) {
@@ -301,6 +302,18 @@ function compositeQuadIntoScene(
         data[p] = bCol[0];
         data[p + 1] = bCol[1];
         data[p + 2] = bCol[2];
+      } else if (shadowPx > 0) {
+        // Realistic thin physical paper-on-paper contact shadow (2-5px soft bevel darkening)
+        const du = u < 0 ? -u : u > tex.w - 1 ? u - (tex.w - 1) : 0;
+        const dv = v < 0 ? -v : v > tex.h - 1 ? v - (tex.h - 1) : 0;
+        const dist = Math.hypot(du, dv);
+        if (dist > 0 && dist <= shadowPx) {
+          const atten = 1 - 0.16 * (1 - dist / shadowPx);
+          const p = (y * w + x) * 4;
+          data[p] = clampByte(data[p] * atten);
+          data[p + 1] = clampByte(data[p + 1] * atten);
+          data[p + 2] = clampByte(data[p + 2] * atten);
+        }
       }
     }
   }
@@ -370,6 +383,7 @@ interface ScenarioCase {
   title: string;
   mode: ScanDetectionMode;
   expectDetected: boolean;
+  seedPoint?: { x: number; y: number };
   gtQuad: Quad | null;
   build: () => SynthBuffer;
 }
@@ -561,11 +575,141 @@ const SCENARIOS: ScenarioCase[] = [
       return s;
     },
   },
+  {
+    id: '10-white-on-white-stack',
+    title: 'Tờ A4 trắng chồng trực tiếp lên xấp giấy trắng khác (Top-Sheet Isolation)',
+    mode: 'document',
+    expectDetected: true,
+    gtQuad: [
+      { x: 0.24, y: 0.19 },
+      { x: 0.78, y: 0.2 },
+      { x: 0.77, y: 0.8 },
+      { x: 0.23, y: 0.79 },
+    ],
+    build: () => {
+      const s = createBuffer(W, H, 100, 78, 58);
+      addWoodDeskTexture(s, 100, 78, 58);
+      // Bottom white sheet #1 (larger, shifted left-up)
+      const bot1 = createDocumentTexture(360, 500, 'a4-text');
+      dimScene(bot1, 0.96);
+      compositeQuadIntoScene(
+        s,
+        bot1,
+        [
+          { x: 0.08, y: 0.08 },
+          { x: 0.74, y: 0.09 },
+          { x: 0.73, y: 0.77 },
+          { x: 0.07, y: 0.76 },
+        ],
+        { dropShadowPx: 4 }
+      );
+      // Bottom white sheet #2 (shifted right-down)
+      const bot2 = createDocumentTexture(360, 500, 'a4-text');
+      dimScene(bot2, 0.975);
+      compositeQuadIntoScene(
+        s,
+        bot2,
+        [
+          { x: 0.26, y: 0.24 },
+          { x: 0.93, y: 0.25 },
+          { x: 0.92, y: 0.92 },
+          { x: 0.25, y: 0.91 },
+        ],
+        { dropShadowPx: 4 }
+      );
+      // TOP white A4 sheet sitting cleanly over both underlying white sheets!
+      const topSheet = createDocumentTexture(360, 500, 'a4-text');
+      compositeQuadIntoScene(s, topSheet, SCENARIOS[9].gtQuad!, { dropShadowPx: 5 });
+      return s;
+    },
+  },
+  {
+    id: '11-messy-rotated-overlap',
+    title: 'Nhiều tờ tài liệu chồng mép xoay lệch góc lộn xộn trên bàn',
+    mode: 'document',
+    expectDetected: true,
+    gtQuad: (() => {
+      // Top sheet rotated +5 deg near center
+      const cx = 0.51;
+      const cy = 0.5;
+      const hw = 0.27;
+      const hh = 0.29;
+      const rad = (5 * Math.PI) / 180;
+      const cs = Math.cos(rad);
+      const sn = Math.sin(rad);
+      const rot = (dx: number, dy: number) => ({
+        x: cx + (dx * cs - dy * (H / W) * sn),
+        y: cy + ((dx * (W / H)) * sn + dy * cs),
+      });
+      return [rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh)] as Quad;
+    })(),
+    build: () => {
+      const makeRotQuad = (cx: number, cy: number, hw: number, hh: number, deg: number): Quad => {
+        const rad = (deg * Math.PI) / 180;
+        const cs = Math.cos(rad);
+        const sn = Math.sin(rad);
+        const rot = (dx: number, dy: number) => ({
+          x: cx + (dx * cs - dy * (H / W) * sn),
+          y: cy + ((dx * (W / H)) * sn + dy * cs),
+        });
+        return [rot(-hw, -hh), rot(hw, -hh), rot(hw, hh), rot(-hw, hh)];
+      };
+      const s = createBuffer(W, H, 94, 72, 54);
+      addWoodDeskTexture(s, 94, 72, 54);
+      // Underlying sheet #1 rotated -19 deg on left
+      const u1 = createDocumentTexture(340, 470, 'dense-table');
+      dimScene(u1, 0.94);
+      compositeQuadIntoScene(s, u1, makeRotQuad(0.36, 0.44, 0.26, 0.28, -19), { dropShadowPx: 4 });
+      // Underlying sheet #2 rotated +21 deg on right-bottom
+      const u2 = createDocumentTexture(340, 470, 'a4-text');
+      dimScene(u2, 0.96);
+      compositeQuadIntoScene(s, u2, makeRotQuad(0.64, 0.57, 0.26, 0.28, 21), { dropShadowPx: 4 });
+      // TOP sheet rotated +5 deg overlapping BOTH rotated sheets (creating T-junctions on all 4 sides!)
+      const topDoc = createDocumentTexture(360, 500, 'a4-text');
+      compositeQuadIntoScene(s, topDoc, SCENARIOS[10].gtQuad!, { dropShadowPx: 5 });
+      return s;
+    },
+  },
+  {
+    id: '12-tap-to-select-sheet',
+    title: 'Chạm chọn tờ cụ thể giữa 2 tờ đặt lệch nhau trên bàn (Tap-to-Select)',
+    mode: 'document',
+    expectDetected: true,
+    seedPoint: { x: 0.72, y: 0.54 },
+    gtQuad: [
+      { x: 0.48, y: 0.2 },
+      { x: 0.94, y: 0.21 },
+      { x: 0.93, y: 0.86 },
+      { x: 0.47, y: 0.85 },
+    ],
+    build: () => {
+      const s = createBuffer(W, H, 96, 74, 56);
+      addWoodDeskTexture(s, 96, 74, 56);
+      // Left sheet (larger, slightly covering center)
+      const leftDoc = createDocumentTexture(340, 480, 'a4-text');
+      dimScene(leftDoc, 0.95);
+      compositeQuadIntoScene(
+        s,
+        leftDoc,
+        [
+          { x: 0.06, y: 0.14 },
+          { x: 0.56, y: 0.15 },
+          { x: 0.55, y: 0.84 },
+          { x: 0.05, y: 0.83 },
+        ],
+        { dropShadowPx: 4 }
+      );
+      // Right sheet (overlapping slightly on top, user taps at x=0.72, y=0.54!)
+      const rightDoc = createDocumentTexture(340, 480, 'dense-table');
+      compositeQuadIntoScene(s, rightDoc, SCENARIOS[11].gtQuad!, { dropShadowPx: 5 });
+      return s;
+    },
+  },
 ];
 
 function runDetectionBenchmarks() {
   console.log('========================================================================');
-  console.log('  PANDAPDF CV ENGINE — 8 SCENARIOS + FALSE-POSITIVE CONTROL BENCHMARK');
+  console.log('  PANDAPDF CV ENGINE — 11 SCENARIOS + FALSE-POSITIVE CONTROL BENCHMARK');
   console.log('========================================================================');
 
   let passed = 0;
@@ -585,6 +729,7 @@ function runDetectionBenchmarks() {
 
     const res = detectDocumentInRgba(detFrame.data, detFrame.w, detFrame.h, {
       detectionMode: sc.mode,
+      seedPoint: sc.seedPoint,
       includeDiagnostics: true,
     });
     totalMs += res.processingMs;

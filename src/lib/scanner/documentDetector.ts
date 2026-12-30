@@ -19,11 +19,14 @@ import {
   hasValidQuadAngles,
   isConvexQuad,
   orderCornersTLTRBRBL,
+  pointInQuadMargin,
   quadArea,
   quadCornerError,
 } from './geometry';
 import {
   ImageFeatureMaps,
+  estimateLocalTextOrientation,
+  evaluateInternalCreaseCrossing,
   evaluateQuadTextStructure,
   extractImageFeatures,
   sampleBilinearF32,
@@ -304,6 +307,35 @@ function generateContourCandidates(
     out.push({ corners: q, source: 'contour' });
   }
 
+  // Mask 5 (Document Mode — Overlapping White-Paper Stack Slicer):
+  // Slices merged bright paper piles along thin paper-on-paper contact-shadow creases (`creaseMap`),
+  // breaking stacked A4 sheets apart so the TOP sheet emerges as its own crisp 4-corner contour!
+  if (mode === 'document') {
+    const { creaseMap } = feat;
+    const mask5 = new Uint8Array(n);
+    const thrStack = Math.max(50, Math.min(thr1, p55));
+    for (let i = 0; i < n; i++) {
+      if (bgL[i] >= thrStack) mask5[i] = 1;
+    }
+    // Cut through every directional paper-on-paper crease (dilated 1px) so overlapping white sheets separate cleanly
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const i = row + x;
+        if (creaseMap[i] >= 44) {
+          mask5[i] = 0;
+          mask5[i - 1] = 0;
+          mask5[i + 1] = 0;
+          mask5[i - w] = 0;
+          mask5[i + w] = 0;
+        }
+      }
+    }
+    for (const q of extractQuadsFromBinaryMask(mask5, w, h, 0.06, 0.9)) {
+      out.push({ corners: q, source: 'contour' });
+    }
+  }
+
   return out;
 }
 
@@ -316,7 +348,7 @@ function generateHoughLineCandidates(
   feat: ImageFeatureMaps,
   mode: ScanDetectionMode
 ): RawCandidate[] {
-  const { w, h, cannyEdges, gradX, gradY, gradMag, bgL } = feat;
+  const { w, h, cannyEdges, gradX, gradY, gradMag, bgL, creaseMap, lumaGradX, lumaGradY } = feat;
   const diag = Math.ceil(Math.hypot(w, h));
   const rhoOffset = diag;
   const rhoBins = diag * 2 + 1;
@@ -342,14 +374,27 @@ function generateHoughLineCandidates(
       let gy: number;
       let mag: number;
       if (mode === 'document') {
-        gx =
+        const bgGx =
           (bgL[i - w + 1] + 2 * bgL[i + 1] + bgL[i + w + 1] - (bgL[i - w - 1] + 2 * bgL[i - 1] + bgL[i + w - 1])) *
           0.25;
-        gy =
+        const bgGy =
           (bgL[i + w - 1] + 2 * bgL[i + w] + bgL[i + w + 1] - (bgL[i - w - 1] + 2 * bgL[i - w] + bgL[i - w + 1])) *
           0.25;
-        mag = Math.hypot(gx, gy);
-        if (mag < 6.5) continue;
+        const bgMag = Math.hypot(bgGx, bgGy);
+        const cr = creaseMap[i];
+        if (bgMag >= 6.5) {
+          gx = bgGx;
+          gy = bgGy;
+          mag = bgMag;
+        } else if (cr >= 42) {
+          // Thin white-on-white paper contact-shadow crease also votes in Hough!
+          gx = lumaGradX[i];
+          gy = lumaGradY[i];
+          mag = Math.max(8, (cr / 255) * 24);
+          if (Math.hypot(gx, gy) < 1.5) continue;
+        } else {
+          continue;
+        }
       } else {
         if (!cannyEdges[i]) continue;
         gx = gradX[i];
@@ -427,31 +472,23 @@ function generateHoughLineCandidates(
     });
     if (!dup) {
       lines.push(pk);
-      if (lines.length >= 12) break;
+      if (lines.length >= 16) break;
     }
   }
 
   if (lines.length < 4) return [];
 
-  // Cluster lines into 2 quasi-orthogonal families around the strongest line's orientation
-  // (allow up to ±30° within each family so strong perspective keystones converge properly!)
-  const baseTheta = lines[0].theta;
-  const famA: HoughLine[] = [];
-  const famB: HoughLine[] = [];
-
+  // Try up to 2 distinct dominant orientation clusters (handles messy overlapping sheets at different angles!)
+  const seedThetas: number[] = [lines[0].theta];
   for (const l of lines) {
-    let diff = Math.abs(l.theta - baseTheta);
+    let diff = Math.abs(l.theta - seedThetas[0]);
     if (diff > Math.PI * 0.5) diff = Math.PI - diff;
-    if (diff <= 0.52) {
-      famA.push(l);
-    } else if (Math.abs(diff - Math.PI * 0.5) <= 0.52) {
-      famB.push(l);
+    const distFromOrtho = Math.min(diff, Math.abs(diff - Math.PI * 0.5));
+    if (distFromOrtho > 0.24) {
+      seedThetas.push(l.theta);
+      break;
     }
   }
-
-  const topA = famA.slice(0, 4);
-  const topB = famB.slice(0, 4);
-  if (topA.length < 2 || topB.length < 2) return [];
 
   const intersect = (l1: HoughLine, l2: HoughLine): { x: number; y: number } | null => {
     const det = l1.nx * l2.ny - l1.ny * l2.nx;
@@ -465,49 +502,66 @@ function generateHoughLineCandidates(
   const margin = Math.max(w, h) * 0.06;
   const out: RawCandidate[] = [];
 
-  for (let i = 0; i < topA.length; i++) {
-    for (let j = i + 1; j < topA.length; j++) {
-      const a1 = topA[i];
-      const a2 = topA[j];
-      for (let k = 0; k < topB.length; k++) {
-        for (let m = k + 1; m < topB.length; m++) {
-          const b1 = topB[k];
-          const b2 = topB[m];
-          const p1 = intersect(a1, b1);
-          const p2 = intersect(a1, b2);
-          const p3 = intersect(a2, b2);
-          const p4 = intersect(a2, b1);
-          if (!p1 || !p2 || !p3 || !p4) continue;
-          if (
-            p1.x < -margin ||
-            p1.x > w + margin ||
-            p1.y < -margin ||
-            p1.y > h + margin ||
-            p2.x < -margin ||
-            p2.x > w + margin ||
-            p2.y < -margin ||
-            p2.y > h + margin ||
-            p3.x < -margin ||
-            p3.x > w + margin ||
-            p3.y < -margin ||
-            p3.y > h + margin ||
-            p4.x < -margin ||
-            p4.x > w + margin ||
-            p4.y < -margin ||
-            p4.y > h + margin
-          ) {
-            continue;
+  for (const baseTheta of seedThetas) {
+    const famA: HoughLine[] = [];
+    const famB: HoughLine[] = [];
+    for (const l of lines) {
+      let diff = Math.abs(l.theta - baseTheta);
+      if (diff > Math.PI * 0.5) diff = Math.PI - diff;
+      if (diff <= 0.44) {
+        famA.push(l);
+      } else if (Math.abs(diff - Math.PI * 0.5) <= 0.44) {
+        famB.push(l);
+      }
+    }
+    const topA = famA.slice(0, 4);
+    const topB = famB.slice(0, 4);
+    if (topA.length < 2 || topB.length < 2) continue;
+
+    for (let i = 0; i < topA.length; i++) {
+      for (let j = i + 1; j < topA.length; j++) {
+        const a1 = topA[i];
+        const a2 = topA[j];
+        for (let k = 0; k < topB.length; k++) {
+          for (let m = k + 1; m < topB.length; m++) {
+            const b1 = topB[k];
+            const b2 = topB[m];
+            const p1 = intersect(a1, b1);
+            const p2 = intersect(a1, b2);
+            const p3 = intersect(a2, b2);
+            const p4 = intersect(a2, b1);
+            if (!p1 || !p2 || !p3 || !p4) continue;
+            if (
+              p1.x < -margin ||
+              p1.x > w + margin ||
+              p1.y < -margin ||
+              p1.y > h + margin ||
+              p2.x < -margin ||
+              p2.x > w + margin ||
+              p2.y < -margin ||
+              p2.y > h + margin ||
+              p3.x < -margin ||
+              p3.x > w + margin ||
+              p3.y < -margin ||
+              p3.y > h + margin ||
+              p4.x < -margin ||
+              p4.x > w + margin ||
+              p4.y < -margin ||
+              p4.y > h + margin
+            ) {
+              continue;
+            }
+            const q = orderCornersTLTRBRBL([
+              { x: clamp(p1.x / w, 0.003, 0.997), y: clamp(p1.y / h, 0.003, 0.997) },
+              { x: clamp(p2.x / w, 0.003, 0.997), y: clamp(p2.y / h, 0.003, 0.997) },
+              { x: clamp(p3.x / w, 0.003, 0.997), y: clamp(p3.y / h, 0.003, 0.997) },
+              { x: clamp(p4.x / w, 0.003, 0.997), y: clamp(p4.y / h, 0.003, 0.997) },
+            ]);
+            if (!isConvexQuad(q) || !hasValidQuadAngles(q, 0.72, 0.14)) continue;
+            const ar = quadArea(q);
+            if (ar < 0.08 || ar > 0.92) continue;
+            out.push({ corners: q, source: 'line-hough' });
           }
-          const q = orderCornersTLTRBRBL([
-            { x: clamp(p1.x / w, 0.003, 0.997), y: clamp(p1.y / h, 0.003, 0.997) },
-            { x: clamp(p2.x / w, 0.003, 0.997), y: clamp(p2.y / h, 0.003, 0.997) },
-            { x: clamp(p3.x / w, 0.003, 0.997), y: clamp(p3.y / h, 0.003, 0.997) },
-            { x: clamp(p4.x / w, 0.003, 0.997), y: clamp(p4.y / h, 0.003, 0.997) },
-          ]);
-          if (!isConvexQuad(q) || !hasValidQuadAngles(q, 0.72, 0.14)) continue;
-          const ar = quadArea(q);
-          if (ar < 0.08 || ar > 0.92) continue;
-          out.push({ corners: q, source: 'line-hough' });
         }
       }
     }
@@ -776,9 +830,17 @@ function scoreCandidateQuad(
   mode: ScanDetectionMode,
   flags: ScannerPipelineFlags,
   plasticSleeve: boolean,
+  seed: CornerPoint,
+  seedExplicit: boolean,
+  textOrient: { angleMod90: number; confidence: number },
   prevCorners?: Quad
-): { breakdown: CandidateScoreBreakdown; meanInteriorLuma: number; occlusionRatio: number } {
-  const { w, h, gradX, gradY, bgL, bgC, smL, cornerResponse, cannyEdges, luma } = feat;
+): {
+  breakdown: CandidateScoreBreakdown;
+  meanInteriorLuma: number;
+  occlusionRatio: number;
+  internalCrossing: number;
+} {
+  const { w, h, gradX, gradY, bgL, bgC, smL, cornerResponse, cannyEdges, creaseMap, luma } = feat;
   const q = raw.corners;
   const qCx = (q[0].x + q[1].x + q[2].x + q[3].x) * 0.25 * w;
   const qCy = (q[0].y + q[1].y + q[2].y + q[3].y) * 0.25 * h;
@@ -831,7 +893,6 @@ function scoreCandidateQuad(
   let foreignCnt = 0;
   for (let i = 0; i < inBgLumas.length; i++) {
     const dL = inBgLumas[i] - refBgL;
-    // Shadow-tolerant: darker paper under phone shadow has negative dL and low chroma shift
     const lErr = dL < 0 ? -dL * 0.48 : dL;
     const cErr = Math.abs(inBgChromas[i] - refBgC) * 1.35;
     const err = lErr + cErr;
@@ -844,6 +905,7 @@ function scoreCandidateQuad(
   // 2) Occlusion-Resilient Perimeter Edge Support (trimmed upper 75% per side!)
   const sideScores: number[] = [];
   const sideSteps: number[] = [];
+  const sideCreases: number[] = [];
   let occludedSamples = 0;
   let totalEdgeSamples = 0;
   let frameClippedCorners = 0;
@@ -867,7 +929,6 @@ function scoreCandidateQuad(
     const len = Math.max(1, Math.hypot(x1 - x0, y1 - y0));
     let nx = -(y1 - y0) / len;
     let ny = (x1 - x0) / len;
-    // Outward normal
     if (nx * ((x0 + x1) * 0.5 - qCx) + ny * ((y0 + y1) * 0.5 - qCy) < 0) {
       nx = -nx;
       ny = -ny;
@@ -878,6 +939,7 @@ function scoreCandidateQuad(
     const SAMPLES = 28;
     const sampleEvs: number[] = [];
     const stepEvs: number[] = [];
+    const creaseEvs: number[] = [];
     for (let k = 0; k < SAMPLES; k++) {
       const t = 0.06 + (0.88 * k) / (SAMPLES - 1);
       const px = x0 + (x1 - x0) * t;
@@ -887,12 +949,13 @@ function scoreCandidateQuad(
         occludedSamples++;
         sampleEvs.push(0);
         stepEvs.push(0);
+        creaseEvs.push(0);
         continue;
       }
 
-      // Check small ±2px normal band for peak edge alignment (robust to 1-2px contour quantization)
       let bestLocal = 0;
       let bestStep = 0;
+      let bestCrease = 0;
       for (const off of [-1.5, 0, 1.5]) {
         const sx = px + nx * off;
         const sy = py + ny * off;
@@ -914,7 +977,10 @@ function scoreCandidateQuad(
         const cStep = Math.abs(bgC[iIn] - bgC[iOut]);
         const midL = sampleBilinearF32(smL, w, h, sx, sy);
         const valley = Math.max(0, Math.min(smL[iIn], smL[iOut]) - midL);
-        const cannyHit = cannyEdges[Math.round(sy) * w + Math.round(sx)] ? 0.24 : 0;
+        const rx = Math.round(sx);
+        const ry = Math.round(sy);
+        const cannyHit = cannyEdges[ry * w + rx] ? 0.24 : 0;
+        const mapCrease = creaseMap[ry * w + rx] / 255;
 
         if (plasticSleeve && bgL[iIn] >= 242 && bgL[iOut] >= refBgL - 26 && cStep < 9 && valley < 2.2) {
           continue;
@@ -922,26 +988,26 @@ function scoreCandidateQuad(
 
         const gradScore = clamp((aligned - 2.2) / 14, 0, 1);
         const stepScore = clamp((Math.max(bgStep, cStep * 0.9) - 2.5) / 16, 0, 1);
-        const smoothStraight = aligned > 2.2 && gTang < gNorm * 0.55;
-        const creaseScore =
+        const smoothStraight = aligned > 2.0 && gTang < gNorm * 0.65;
+        const valleyCrease =
           valley >= 2.0 && smoothStraight && midL >= bgL[iIn] * 0.46
-            ? clamp((valley - 1.2) / 8, 0, 0.9)
+            ? clamp((valley - 1.2) / 8, 0, 0.92)
             : 0;
-        // In Document Mode, require text-erased background step or clean contact shadow crease
-        // so bold internal printed headings & table grid borders NEVER score as outer paper edges!
+        const creaseScore = Math.max(valleyCrease, mapCrease * 0.95);
         const loc =
           mode === 'document'
             ? clamp(
                 Math.max(stepScore, creaseScore) * 0.78 +
                   gradScore * (stepScore > 0.14 || creaseScore > 0.18 ? 0.22 : 0.06) +
-                  cannyHit * (stepScore > 0.12 ? 0.18 : 0.04),
+                  cannyHit * (stepScore > 0.12 || creaseScore > 0.18 ? 0.18 : 0.04),
                 0,
                 1
               )
             : clamp(Math.max(gradScore, stepScore, creaseScore) + cannyHit * 0.22, 0, 1);
         if (loc > bestLocal) {
           bestLocal = loc;
-          bestStep = Math.max(bgStep, cStep * 0.9, valley * 1.4);
+          bestStep = Math.max(bgStep, cStep * 0.9, valley * 1.4, mapCrease * 16);
+          bestCrease = creaseScore;
         }
       }
 
@@ -951,8 +1017,10 @@ function scoreCandidateQuad(
       const oIdx = oy * w + ox;
       outLumaSum += bgL[oIdx];
       outLumaCnt++;
+      // Only penalize same-paper-outside when there is NO genuine paper-on-paper crease separating the 2 sheets!
       if (
         mode === 'document' &&
+        bestCrease < 0.25 &&
         Math.abs(bgL[oIdx] - refBgL) <= 16 &&
         Math.abs(bgC[oIdx] - refBgC) <= 10
       ) {
@@ -962,20 +1030,24 @@ function scoreCandidateQuad(
       if (bestLocal < 0.16) occludedSamples++;
       sampleEvs.push(bestLocal);
       stepEvs.push(bestStep);
+      creaseEvs.push(bestCrease);
     }
 
-    // Trimmed upper 75% mean per side: tolerates 25% finger/pen occlusion on a side!
     sampleEvs.sort((a, b) => b - a);
     stepEvs.sort((a, b) => b - a);
+    creaseEvs.sort((a, b) => b - a);
     const keepN = Math.max(6, Math.floor(SAMPLES * 0.75));
     let sSum = 0;
     let stSum = 0;
+    let crSum = 0;
     for (let i = 0; i < keepN; i++) {
       sSum += sampleEvs[i];
       stSum += stepEvs[i];
+      crSum += creaseEvs[i];
     }
     sideScores.push(sSum / keepN);
     sideSteps.push(stSum / keepN);
+    sideCreases.push(crSum / keepN);
   }
 
   const avgSideEdge = (sideScores[0] + sideScores[1] + sideScores[2] + sideScores[3]) * 0.25;
@@ -983,6 +1055,7 @@ function scoreCandidateQuad(
   const strongSides = sideScores.filter((v) => v >= 0.34).length;
   const edgeSupport = clamp(avgSideEdge * 0.7 + minSideEdge * 0.3, 0, 1);
   const avgStep = (sideSteps[0] + sideSteps[1] + sideSteps[2] + sideSteps[3]) * 0.25;
+  const avgCrease = (sideCreases[0] + sideCreases[1] + sideCreases[2] + sideCreases[3]) * 0.25;
   const samePaperOutsideFrac = samePaperOutsideHits / Math.max(1, outLumaCnt);
 
   // 3) Harris / Shi-Tomasi Corner Feature Support at all 4 vertices
@@ -1010,7 +1083,9 @@ function scoreCandidateQuad(
       if (normPeak >= 0.22) cHits++;
       cSum += normPeak;
     }
-    cornerSupport = clamp((cSum * 0.25) * 0.75 + (cHits * 0.25) * 0.25, 0, 1);
+    const harrisScore = clamp((cSum * 0.25) * 0.75 + (cHits * 0.25) * 0.25, 0, 1);
+    // White-on-white top sheets have crisp crease corners even when bgL contrast is subtle
+    cornerSupport = mode === 'document' ? Math.max(harrisScore, avgCrease * 0.88) : harrisScore;
   }
 
   // 4) Text-Region & Document Structure Score (CRITICAL: rejects bare desks, floor tiles, placemats, vases!)
@@ -1023,19 +1098,16 @@ function scoreCandidateQuad(
   const lumContrast = meanInteriorLuma - meanOutLuma;
   let interiorCoherence = 0;
   if (mode === 'screen') {
-    // Screen mode: luminous screen in dim room (lumContrast > 18) OR dark-slide with crisp bezel contrast
     const brightScreenBonus = clamp((lumContrast - 8) / 55, 0, 1);
     const highContrastBorder = clamp((avgStep - 8) / 30, 0, 1);
-    // Screens contain rich slides/charts/images so lower purity penalty than white paper
     interiorCoherence = clamp(
       brightScreenBonus * 0.45 + highContrastBorder * 0.35 + purity * 0.2,
       0,
       1
     );
   } else {
-    // Document mode: paper interior coherence + prefers brighter sheet than desk/shadow background
-    const brighterPaperBonus = clamp((refBgL - meanOutLuma + 6) / 48, 0, 1);
-    const stepBonus = clamp((avgStep - 4) / 22, 0, 1);
+    const brighterPaperBonus = Math.max(clamp((refBgL - meanOutLuma + 6) / 48, 0, 1), avgCrease * 0.95);
+    const stepBonus = Math.max(clamp((avgStep - 4) / 22, 0, 1), avgCrease * 0.95);
     const paperBrightness = clamp((refBgL - 55) / 110, 0, 1);
     interiorCoherence = clamp(
       purity * 0.46 +
@@ -1059,10 +1131,8 @@ function scoreCandidateQuad(
 
   let aspectPrior = 0.7;
   if (mode === 'screen') {
-    // Projector screens & monitors are landscape: 4:3 (1.33), 16:10 (1.60), 16:9 (1.78), 21:9 (2.33)
     aspectPrior = estRatio >= 1.02 && estRatio <= 2.5 ? 1.0 : estRatio >= 0.85 ? 0.65 : 0.3;
   } else {
-    // Documents: A4 portrait (0.707), A4 landscape (1.414), receipts (0.35..0.6), ID cards (1.58)
     aspectPrior = estRatio >= 0.34 && estRatio <= 2.25 ? 1.0 : 0.45;
   }
   const areaScore =
@@ -1074,7 +1144,6 @@ function scoreCandidateQuad(
       ? 1.0
       : Math.max(0.25, 1.0 - (area - 0.78) * 3.2);
 
-  // Opposite-side balance sanity (rejects degenerate extreme wedges)
   const wBalance = Math.min(topW, botW) / Math.max(1, Math.max(topW, botW));
   const hBalance = Math.min(leftH, rightH) / Math.max(1, Math.max(leftH, rightH));
   const balanceScore = clamp((Math.min(wBalance, hBalance) - 0.35) / 0.45, 0, 1);
@@ -1086,9 +1155,46 @@ function scoreCandidateQuad(
     1
   );
 
-  // 7) Temporal Continuity Prior
+  // 7) Overlapping Top-Sheet Isolation (Physical Law + Text-Line Orientation + Tap-to-Select Seed)
+  let topSheetBonus = 0;
+  let internalCrossing = 0;
+  let internalCrossingPenalty = 0;
+  const seedMargin = pointInQuadMargin(seed, q);
+  const seedInside = seedMargin >= 0;
+
+  if (mode === 'document' && flags.enableTopSheetStackIsolation) {
+    // 7A) Physical Top-Sheet Law: penalize merged stacks where another sheet's straight crease cuts across interior!
+    internalCrossing = evaluateInternalCreaseCrossing(feat, q);
+    internalCrossingPenalty = internalCrossing * 1.15;
+
+    // 7B) Text-Line Orientation Alignment: reward sheets whose edges align cleanly with printed text lines!
+    if (textOrient.confidence >= 0.25 && seedInside) {
+      const halfPi = Math.PI * 0.5;
+      let errSum = 0;
+      for (let s = 0; s < 4; s++) {
+        const a = q[s];
+        const b = q[(s + 1) % 4];
+        const edgeAng = ((Math.atan2((b.y - a.y) * h, (b.x - a.x) * w) % halfPi) + halfPi) % halfPi;
+        const diff = Math.abs(edgeAng - textOrient.angleMod90);
+        const angErr = Math.min(diff, halfPi - diff);
+        errSum += angErr;
+      }
+      const meanAngErr = errSum * 0.25;
+      const alignScore = clamp(1 - meanAngErr / 0.24, 0, 1);
+      topSheetBonus += alignScore * 0.32 * textOrient.confidence;
+    }
+
+    // 7C) Tap-to-Select / Center Aim Seed Enclosure Priority
+    if (seedExplicit) {
+      topSheetBonus += seedInside ? 0.65 : -0.6;
+    } else if (seedInside) {
+      topSheetBonus += 0.14;
+    }
+  }
+
+  // 8) Temporal Continuity Prior
   let temporalPrior = 0;
-  if (prevCorners) {
+  if (prevCorners && !seedExplicit) {
     const err = quadCornerError(q, prevCorners).mean;
     if (err < 0.13) {
       temporalPrior = 0.22 * (1 - err / 0.13);
@@ -1102,9 +1208,10 @@ function scoreCandidateQuad(
   );
   const occlusionPenalty =
     (strongSides < 3 ? 0.38 : 0) +
-    (foreignFrac > 0.32 && mode === 'document' ? (foreignFrac - 0.32) * 1.4 : 0);
+    (foreignFrac > 0.32 && mode === 'document' ? (foreignFrac - 0.32) * 1.4 : 0) +
+    internalCrossingPenalty;
 
-  // Weighted fusion (calibrated so true text-bearing documents & meeting screens beat bare desks/vases/placemats!)
+  // Weighted fusion (calibrated so true text-bearing top sheets & meeting screens beat desks/placemats/merged stacks!)
   const wEdge = 1.25;
   const wCorner = flags.enableCornerFeatureScoring ? 0.48 : 0;
   const wText = flags.enableTextRegionScoring ? (mode === 'document' ? 0.88 : 0.62) : 0;
@@ -1117,7 +1224,8 @@ function scoreCandidateQuad(
     textStructureScore * wText +
     interiorCoherence * wInterior +
     geometryScore * wGeom +
-    temporalPrior -
+    temporalPrior +
+    topSheetBonus -
     occlusionPenalty;
 
   return {
@@ -1134,6 +1242,7 @@ function scoreCandidateQuad(
     },
     meanInteriorLuma,
     occlusionRatio,
+    internalCrossing,
   };
 }
 
@@ -1477,6 +1586,10 @@ export function detectDocumentInRgba(
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const detectionMode: ScanDetectionMode = options?.detectionMode ?? 'document';
   const plasticSleeve = Boolean(options?.plasticSleeve);
+  const seedExplicit = Boolean(
+    options?.seedPoint &&
+      (Math.abs(options.seedPoint.x - 0.5) > 0.015 || Math.abs(options.seedPoint.y - 0.5) > 0.015)
+  );
   const seed: CornerPoint = options?.seedPoint ?? { x: 0.5, y: 0.5 };
   const flags: ScannerPipelineFlags = { ...DEFAULT_SCANNER_FLAGS, ...(options?.flags ?? {}) };
 
@@ -1506,9 +1619,15 @@ export function detectDocumentInRgba(
   // Stage 1: Single-pass shared feature extraction
   const feat = extractImageFeatures(rgba, w, h, {
     computeCanny: flags.enableContourDetector || flags.enableLineDetector,
+    computeCrease: detectionMode === 'document' && flags.enableTopSheetStackIsolation,
     computeCorners: flags.enableCornerFeatureScoring || flags.enableSubpixelCornerRefinement,
-    computeText: flags.enableTextRegionScoring,
+    computeText: flags.enableTextRegionScoring || flags.enableTopSheetStackIsolation,
   });
+
+  const textOrient =
+    detectionMode === 'document' && flags.enableTopSheetStackIsolation
+      ? estimateLocalTextOrientation(feat, seed)
+      : { angleMod90: 0, confidence: 0 };
 
   // Stage 2: Run enabled candidate generators
   const rawCandidates: RawCandidate[] = [];
@@ -1520,8 +1639,8 @@ export function detectDocumentInRgba(
   }
   if (flags.enableAnchorEdgeDetector) {
     rawCandidates.push(...generateAnchorEdgeCandidates(feat, seed, plasticSleeve));
-    // Secondary seed at peak text-energy centroid when document is off-center!
-    if (flags.enableTextRegionScoring) {
+    // Secondary seed at peak text-energy centroid when document is off-center (skip if user explicitly tapped a sheet!)
+    if (!seedExplicit && flags.enableTextRegionScoring) {
       let txSum = 0;
       let tySum = 0;
       let twSum = 0;
@@ -1553,13 +1672,13 @@ export function detectDocumentInRgba(
     rawCandidates.push({ corners: options.prevCorners, source: 'anchor-edge' });
   }
 
-  // Fast pre-scoring deduplication (skips near-identical raw quads across masks/generators -> ~3x faster!)
+  // Fast pre-scoring deduplication (64-slot budget ensures Contour Mask 5, Hough & Anchor-Edge are NEVER starved!)
   const dedupedRaw: RawCandidate[] = [];
   for (const raw of rawCandidates) {
-    const isNearDup = dedupedRaw.some((existing) => quadCornerError(existing.corners, raw.corners).max < 0.028);
+    const isNearDup = dedupedRaw.some((existing) => quadCornerError(existing.corners, raw.corners).max < 0.026);
     if (!isNearDup) {
       dedupedRaw.push(raw);
-      if (dedupedRaw.length >= 28) break;
+      if (dedupedRaw.length >= 64) break;
     }
   }
 
@@ -1568,22 +1687,63 @@ export function detectDocumentInRgba(
     cand: CandidateQuad;
     meanInteriorLuma: number;
     occlusionRatio: number;
+    internalCrossing: number;
   }> = [];
 
   for (const raw of dedupedRaw) {
-    const { breakdown, meanInteriorLuma, occlusionRatio } = scoreCandidateQuad(
+    const { breakdown, meanInteriorLuma, occlusionRatio, internalCrossing } = scoreCandidateQuad(
       feat,
       raw,
       detectionMode,
       flags,
       plasticSleeve,
+      seed,
+      seedExplicit,
+      textOrient,
       options?.prevCorners
     );
     scored.push({
       cand: { corners: raw.corners, breakdown },
       meanInteriorLuma,
       occlusionRatio,
+      internalCrossing,
     });
+  }
+
+  // Stage 3B: Safe First-Enclosure Top-Sheet Priority (Document Mode):
+  // ONLY demote outer candidate A if A actually has an internal crease slicing through it
+  // (`outer.internalCrossing >= 0.22`) while clean inner sheet B (`inner.internalCrossing <= 0.14`)
+  // sits strictly inside A around `seed`! Guarantees single clean documents are NEVER demoted!
+  if (detectionMode === 'document' && flags.enableTopSheetStackIsolation && scored.length >= 2) {
+    for (let i = 0; i < scored.length; i++) {
+      const outer = scored[i];
+      if (outer.internalCrossing < 0.22) continue;
+      const qA = outer.cand.corners;
+      if (pointInQuadMargin(seed, qA) < 0) continue;
+      const areaA = quadArea(qA);
+
+      for (let j = 0; j < scored.length; j++) {
+        if (i === j) continue;
+        const inner = scored[j];
+        if (inner.internalCrossing > 0.14) continue;
+        const qB = inner.cand.corners;
+        const areaB = quadArea(qB);
+        if (areaB >= areaA * 0.85 || areaB < 0.12) continue;
+        if (pointInQuadMargin(seed, qB) < 0) continue;
+        if (inner.cand.breakdown.edgeSupport < 0.52 || inner.cand.breakdown.interiorCoherence < 0.48) {
+          continue;
+        }
+        let enclosedCount = 0;
+        for (let c = 0; c < 4; c++) {
+          if (pointInQuadMargin(qB[c], qA) >= -0.02) enclosedCount++;
+        }
+        if (enclosedCount === 4) {
+          outer.cand.breakdown.occlusionPenalty += 0.65;
+          outer.cand.breakdown.totalScore -= 0.65;
+          break;
+        }
+      }
+    }
   }
 
   scored.sort((a, b) => b.cand.breakdown.totalScore - a.cand.breakdown.totalScore);

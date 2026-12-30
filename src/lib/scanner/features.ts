@@ -1,3 +1,4 @@
+import { CornerPoint } from '../../types';
 import { Quad } from './types';
 import { clamp } from './geometry';
 
@@ -23,6 +24,8 @@ export interface ImageFeatureMaps {
   bgC: Uint8Array;
   /** Adaptive Canny edge binary map (0 or 1) */
   cannyEdges: Uint8Array;
+  /** Directional paper-on-paper contact-shadow crease map (0..255, slices merged overlapping white sheets!) */
+  creaseMap: Uint8Array;
   /** Shi-Tomasi / Harris corner response map */
   cornerResponse: Float32Array;
   /** Stroke/text transition energy map (high on printed text, tables & slide bullets; near 0 on blank surfaces) */
@@ -358,13 +361,134 @@ function computeTextEnergyMap(
 }
 
 /**
+ * Directional Paper-on-Paper Contact-Shadow & Sheet-Bevel Detector (0..255).
+ * Isolates razor-thin 1-3px contact shadow valleys & subtle step bevels between two overlapping
+ * white sheets while rejecting broken printed text characters (which have dark jet-black ink &
+ * strong tangential clutter).
+ */
+function computePaperCreaseMap(
+  luma: Uint8Array,
+  smL: Float32Array,
+  bgL: Uint8Array,
+  bgC: Uint8Array,
+  gx: Float32Array,
+  gy: Float32Array,
+  w: number,
+  h: number,
+  noiseLevel: number
+): Uint8Array {
+  const n = w * h;
+  const raw = new Uint8Array(n);
+  // 4 perpendicular normal directions: H-edge (0,1), V-edge (1,0), diag+ (1,1), diag- (1,-1)
+  const dirs: ReadonlyArray<[number, number]> = [
+    [0, 3],
+    [3, 0],
+    [2, 2],
+    [2, -2],
+  ];
+
+  // Noise-adaptive valley threshold: prevents high-ISO low-light grain from triggering fake creases
+  const minValley = Math.max(3.6, noiseLevel * 1.25);
+
+  for (let y = 4; y < h - 4; y++) {
+    const row = y * w;
+    for (let x = 4; x < w - 4; x++) {
+      const i = row + x;
+      const curL = smL[i];
+      const bgHere = bgL[i];
+      // Paper-on-paper contact shadows are soft gray (>= 66% of paper brightness in RAW luma!),
+      // whereas 1px printed table borders & their immediate 1px Gaussian-blur neighbors have a dark
+      // ink pixel (< 58% of paper brightness) right next to them -> 100% rejected!
+      const inkFloor = bgHere * 0.58;
+      if (
+        bgHere < 85 ||
+        luma[i] < bgHere * 0.66 ||
+        curL < bgHere * 0.66 ||
+        luma[i - 1] < inkFloor ||
+        luma[i + 1] < inkFloor ||
+        luma[i - w] < inkFloor ||
+        luma[i + w] < inkFloor
+      ) {
+        continue;
+      }
+
+      let bestVal = 0;
+      for (let d = 0; d < 4; d++) {
+        const dx = dirs[d][0];
+        const dy = dirs[d][1];
+        const iA = (y - dy) * w + (x - dx);
+        const iB = (y + dy) * w + (x + dx);
+        // Both sides flanking a paper-on-paper crease must be relatively clean paper margins
+        const bgA = bgL[iA];
+        const bgB = bgL[iB];
+        if (bgA < 85 || bgB < 85) continue;
+        if (bgA - smL[iA] > 18 || bgB - smL[iB] > 18) continue;
+
+        const flankMin = smL[iA] < smL[iB] ? smL[iA] : smL[iB];
+        const valley = flankMin - curL;
+        const bgStep = Math.abs(bgA - bgB);
+        const cStep = Math.abs(bgC[iA] - bgC[iB]);
+
+        // Directional normal vs tangential smoothness check
+        const len = Math.hypot(dx, dy);
+        const nx = dx / len;
+        const ny = dy / len;
+        const tx = -ny;
+        const ty = nx;
+        const nG = Math.abs(gx[i] * nx + gy[i] * ny);
+        const tG = Math.abs(gx[i] * tx + gy[i] * ty);
+
+        // 1) Thin soft contact shadow valley between overlapping white sheets
+        if (valley >= minValley && valley <= 48 && tG <= nG * 1.15 + 3.0) {
+          const vs = Math.min(255, Math.round(((valley - minValley * 0.6) / 14) * 255));
+          if (vs > bestVal) bestVal = vs;
+        }
+        // 2) Clean subtle paper-to-paper brightness/tint bevel step
+        if ((bgStep >= Math.max(4.5, noiseLevel * 1.1) || cStep >= 5.0) && nG >= 2.8 && tG <= nG * 0.72) {
+          const ss = Math.min(255, Math.round(((Math.max(bgStep, cStep) - 3.0) / 16) * 255));
+          if (ss > bestVal) bestVal = ss;
+        }
+      }
+      raw[i] = bestVal;
+    }
+  }
+
+  // Tangential continuity gate: keep pixels supported by at least 2 neighbors in 3x3 (drops isolated speckles)
+  const out = new Uint8Array(n);
+  for (let y = 2; y < h - 2; y++) {
+    const row = y * w;
+    for (let x = 2; x < w - 2; x++) {
+      const i = row + x;
+      const v = raw[i];
+      if (v < 30) continue;
+      let neighbors = 0;
+      if (raw[i - 1] >= 26) neighbors++;
+      if (raw[i + 1] >= 26) neighbors++;
+      if (raw[i - w] >= 26) neighbors++;
+      if (raw[i + w] >= 26) neighbors++;
+      if (raw[i - w - 1] >= 26) neighbors++;
+      if (raw[i - w + 1] >= 26) neighbors++;
+      if (raw[i + w - 1] >= 26) neighbors++;
+      if (raw[i + w + 1] >= 26) neighbors++;
+      if (neighbors >= 2) out[i] = v;
+    }
+  }
+  return out;
+}
+
+/**
  * Extracts all shared multi-scale CV feature maps from an RGBA buffer in a single pass (~2–4ms at 240px).
  */
 export function extractImageFeatures(
   rgba: Uint8ClampedArray,
   w: number,
   h: number,
-  options?: { computeCanny?: boolean; computeCorners?: boolean; computeText?: boolean }
+  options?: {
+    computeCanny?: boolean;
+    computeCrease?: boolean;
+    computeCorners?: boolean;
+    computeText?: boolean;
+  }
 ): ImageFeatureMaps {
   const n = w * h;
   const luma = new Uint8Array(n);
@@ -506,6 +630,11 @@ export function extractImageFeatures(
       ? computeAdaptiveCanny(gradX, gradY, gradMag, w, h)
       : new Uint8Array(n);
 
+  const creaseMap =
+    options?.computeCrease !== false
+      ? computePaperCreaseMap(luma, smL, bgL, bgC, lumaGradX, lumaGradY, w, h, noiseLevel)
+      : new Uint8Array(n);
+
   const cornerResponse =
     options?.computeCorners !== false ? computeCornerResponseMap(bgL, w, h) : new Float32Array(n);
 
@@ -527,6 +656,7 @@ export function extractImageFeatures(
     bgL,
     bgC,
     cannyEdges,
+    creaseMap,
     cornerResponse,
     textEnergy,
     sharpness,
@@ -688,3 +818,169 @@ export function sampleBilinearF32(
     arr[i00 + w + 1] * fx * fy
   );
 }
+
+/**
+ * Estimates dominant text-line orientation modulo 90° (`angleMod90` in `[0, π/2)`) inside a
+ * local neighborhood around `seed` using double-angle circular voting over ink gradients.
+ * When messy documents overlap at different rotations, the top sheet's edges align cleanly
+ * with the text lines inside it while underlying sheets rotated differently disagree!
+ */
+export function estimateLocalTextOrientation(
+  feat: ImageFeatureMaps,
+  seed: CornerPoint
+): { angleMod90: number; confidence: number } {
+  const { w, h, textEnergy, lumaGradX, lumaGradY } = feat;
+  const cx = clamp(Math.round(seed.x * w), 8, w - 9);
+  const cy = clamp(Math.round(seed.y * h), 8, h - 9);
+  const rx = Math.max(14, Math.round(w * 0.22));
+  const ry = Math.max(14, Math.round(h * 0.22));
+  const x0 = Math.max(2, cx - rx);
+  const x1 = Math.min(w - 3, cx + rx);
+  const y0 = Math.max(2, cy - ry);
+  const y1 = Math.min(h - 3, cy + ry);
+
+  // 4-fold circular moment (cos(4θ), sin(4θ)) wraps every 90° (text baseline & vertical stems align!)
+  let c4 = 0;
+  let s4 = 0;
+  let wSum = 0;
+  for (let y = y0; y <= y1; y += 2) {
+    const row = y * w;
+    for (let x = x0; x <= x1; x += 2) {
+      const i = row + x;
+      if (textEnergy[i] < 36) continue;
+      const gx = lumaGradX[i];
+      const gy = lumaGradY[i];
+      const mag = Math.hypot(gx, gy);
+      if (mag < 6) continue;
+      const ang = Math.atan2(gy, gx);
+      const wt = Math.min(3, mag / 14);
+      c4 += Math.cos(4 * ang) * wt;
+      s4 += Math.sin(4 * ang) * wt;
+      wSum += wt;
+    }
+  }
+
+  if (wSum < 25) return { angleMod90: 0, confidence: 0 };
+  const R = Math.hypot(c4, s4) / wSum;
+  const halfPi = Math.PI * 0.5;
+  const rawAng = Math.atan2(s4, c4) * 0.25;
+  const angleMod90 = ((rawAng % halfPi) + halfPi) % halfPi;
+  return { angleMod90, confidence: clamp((R - 0.14) / 0.45, 0, 1) };
+}
+
+/**
+ * Physical Top-Sheet Law Evaluator (Gap-Free 32-Bin Projective Crease Scan):
+ * A true TOP sheet has NO long continuous paper-on-paper crease slicing straight across its interior!
+ * A merged stack (top + bottom sheet) or wrong outer pile WILL have a straight crease from the top
+ * sheet cutting 38%-100% across its interior. Binning across 32 u-slices and 32 v-slices catches
+ * ANY interior sheet boundary regardless of exact position with zero blind gaps!
+ */
+export function evaluateInternalCreaseCrossing(
+  feat: ImageFeatureMaps,
+  quad: Quad
+): number {
+  const { w, h, creaseMap } = feat;
+  const BINS = 32;
+  const uHits = new Uint16Array(BINS);
+  const vHits = new Uint16Array(BINS);
+  const uMaxConsec = new Uint16Array(BINS);
+  const vMaxConsec = new Uint16Array(BINS);
+
+  const projectPt = (u: number, v: number): [number, number] => [
+    ((1 - u) * (1 - v) * quad[0].x +
+      u * (1 - v) * quad[1].x +
+      u * v * quad[2].x +
+      (1 - u) * v * quad[3].x) *
+      w,
+    ((1 - u) * (1 - v) * quad[0].y +
+      u * (1 - v) * quad[1].y +
+      u * v * quad[2].y +
+      (1 - u) * v * quad[3].y) *
+      h,
+  ];
+
+  // Sample 32x32 interior projective grid (strictly inside 0.09..0.91 away from the candidate's own 4 edges)
+  const gridHit = new Uint8Array(BINS * BINS);
+  for (let bv = 0; bv < BINS; bv++) {
+    const v = 0.09 + (bv / (BINS - 1)) * 0.82;
+    for (let bu = 0; bu < BINS; bu++) {
+      const u = 0.09 + (bu / (BINS - 1)) * 0.82;
+      const [px, py] = projectPt(u, v);
+      const ix = Math.round(px);
+      const iy = Math.round(py);
+      if (ix < 3 || ix >= w - 3 || iy < 3 || iy >= h - 3) continue;
+
+      // 3x3 max on creaseMap so a 1px-thin shadow crease never slips between grid samples
+      let peak = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const r = (iy + dy) * w + ix;
+        const m0 = creaseMap[r - 1];
+        const m1 = creaseMap[r];
+        const m2 = creaseMap[r + 1];
+        if (m0 > peak) peak = m0;
+        if (m1 > peak) peak = m1;
+        if (m2 > peak) peak = m2;
+      }
+      if (peak >= 40) {
+        gridHit[bv * BINS + bu] = 1;
+        uHits[bu]++;
+        vHits[bv]++;
+      }
+    }
+  }
+
+  // Compute longest contiguous run along every u-column and every v-row (allowing 1-cell bridge)
+  for (let bu = 0; bu < BINS; bu++) {
+    let cur = 0;
+    let miss = 0;
+    let best = 0;
+    for (let bv = 0; bv < BINS; bv++) {
+      const hit =
+        gridHit[bv * BINS + bu] ||
+        (bu > 0 && gridHit[bv * BINS + bu - 1]) ||
+        (bu + 1 < BINS && gridHit[bv * BINS + bu + 1]);
+      if (hit) {
+        cur++;
+        miss = 0;
+        if (cur > best) best = cur;
+      } else {
+        miss++;
+        if (miss > 1) cur = 0;
+      }
+    }
+    uMaxConsec[bu] = best;
+  }
+
+  for (let bv = 0; bv < BINS; bv++) {
+    let cur = 0;
+    let miss = 0;
+    let best = 0;
+    for (let bu = 0; bu < BINS; bu++) {
+      const hit =
+        gridHit[bv * BINS + bu] ||
+        (bv > 0 && gridHit[(bv - 1) * BINS + bu]) ||
+        (bv + 1 < BINS && gridHit[(bv + 1) * BINS + bu]);
+      if (hit) {
+        cur++;
+        miss = 0;
+        if (cur > best) best = cur;
+      } else {
+        miss++;
+        if (miss > 1) cur = 0;
+      }
+    }
+    vMaxConsec[bv] = best;
+  }
+
+  let worstFrac = 0;
+  for (let i = 0; i < BINS; i++) {
+    const fU = uMaxConsec[i] / BINS;
+    const fV = vMaxConsec[i] / BINS;
+    if (fU > worstFrac) worstFrac = fU;
+    if (fV > worstFrac) worstFrac = fV;
+  }
+
+  // Only penalize long continuous interior creases (>= 38% of sheet width/height)
+  return clamp((worstFrac - 0.36) / 0.42, 0, 1);
+}
+

@@ -232,6 +232,42 @@ function mapVideoCornersToCoverDisplay(
   })) as Quad;
 }
 
+/**
+ * Exact inverse of `mapVideoCornersToCoverDisplay`: converts a user tap point (0..1 on cover-fitted
+ * viewfinder) into normalized raw video frame coordinates (0..1) for Tap-to-Select Sheet targeting.
+ */
+function mapCoverDisplayPointToVideo(
+  pt: CornerPoint,
+  videoW: number,
+  videoH: number,
+  boxW: number,
+  boxH: number
+): CornerPoint {
+  if (!videoW || !videoH || !boxW || !boxH) return pt;
+  const videoAspect = videoW / videoH;
+  const boxAspect = boxW / boxH;
+
+  let scaleX = 1;
+  let scaleY = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  if (videoAspect > boxAspect) {
+    const renderedW = boxH * videoAspect;
+    scaleX = renderedW / boxW;
+    offsetX = (renderedW - boxW) / (2 * boxW);
+  } else {
+    const renderedH = boxW / videoAspect;
+    scaleY = renderedH / boxH;
+    offsetY = (renderedH - boxH) / (2 * boxH);
+  }
+
+  return {
+    x: Math.max(0.06, Math.min(0.94, (pt.x + offsetX) / scaleX)),
+    y: Math.max(0.06, Math.min(0.94, (pt.y + offsetY) / scaleY)),
+  };
+}
+
 export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   preferences,
   onSaveDocument,
@@ -283,6 +319,12 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const [cvFlags, setCvFlags] = useState<ScannerPipelineFlags>(DEFAULT_SCANNER_FLAGS);
   const cvFlagsRef = useRef<ScannerPipelineFlags>(cvFlags);
   cvFlagsRef.current = cvFlags;
+  const [selectedSheetSeed, setSelectedSheetSeed] = useState<{
+    display: CornerPoint;
+    video: CornerPoint;
+  } | null>(null);
+  const selectedSheetSeedRef = useRef<CornerPoint | null>(null);
+  selectedSheetSeedRef.current = selectedSheetSeed?.video ?? null;
   const trackerRef = useRef<TemporalCornerTracker>(new TemporalCornerTracker());
   const [retakePageIndex, setRetakePageIndex] = useState<number | null>(null);
   const retakePageIdRef = useRef<string | null>(null);
@@ -691,6 +733,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     renderedDisplayCornersRef.current = null;
     quadOpacityRef.current = 0;
     cornerDetectedRef.current = false;
+    setSelectedSheetSeed(null);
     trackerRef.current.reset();
   }, []);
 
@@ -709,6 +752,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       targetVideoCornersRef.current = null;
       smoothedCornersRef.current = null;
       cornerDetectedRef.current = false;
+      setSelectedSheetSeed(null);
       trackerRef.current.reset();
       setCornerDetected(false);
       setSteadyProgress(0);
@@ -902,6 +946,24 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     const rect = box.getBoundingClientRect();
     const nx = Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const ny = Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / Math.max(1, rect.height)));
+
+    // Tap-to-Select Sheet: also target overlapping top-sheet detection at the exact tapped sheet!
+    const video = videoRef.current;
+    if (autoCornerCrop && video && video.videoWidth > 0 && video.videoHeight > 0) {
+      const videoPt = mapCoverDisplayPointToVideo(
+        { x: nx, y: ny },
+        video.videoWidth,
+        video.videoHeight,
+        rect.width,
+        rect.height
+      );
+      setSelectedSheetSeed({ display: { x: nx, y: ny }, video: videoPt });
+      selectedSheetSeedRef.current = videoPt;
+      // Release old quad lock immediately so the wireframe snaps cleanly onto the newly tapped sheet
+      trackerRef.current.reset();
+      smoothedCornersRef.current = null;
+      targetVideoCornersRef.current = null;
+    }
 
     setFocusRing({ x: nx, y: ny, locked: false });
     if (focusTimerRef.current) window.clearTimeout(focusTimerRef.current);
@@ -1497,6 +1559,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           scratchCanvasRef.current!,
           {
             maxSide: 240,
+            seedPoint: selectedSheetSeedRef.current ?? undefined,
             prevCorners: lockedPrev,
             plasticSleeve: mode === 'plastic-sleeve',
             detectionMode: detMode,
@@ -2655,6 +2718,35 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
               </div>
             )}
 
+            {/* Tap-to-Select Sheet Pin + Quick Reset Pill (for messy overlapping paper piles) */}
+            {selectedSheetSeed && autoCornerCrop && (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 z-10"
+                  style={{
+                    left: `${selectedSheetSeed.display.x * 100}%`,
+                    top: `${selectedSheetSeed.display.y * 100}%`,
+                  }}
+                >
+                  <div className="w-4 h-4 rounded-full border-2 border-[#2ED3A3] bg-[#2ED3A3]/25 shadow-sm" />
+                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedSheetSeed(null);
+                    selectedSheetSeedRef.current = null;
+                    trackerRef.current.reset();
+                  }}
+                  className="absolute bottom-3.5 left-3.5 z-20 min-h-[34px] px-3 rounded-full bg-black/70 border border-[#2ED3A3]/55 text-[#6EE7C8] text-[11px] font-bold backdrop-blur-md inline-flex items-center gap-1.5 hover:bg-black/85"
+                >
+                  <span>Đang chọn tờ tại điểm chạm</span>
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+
             {/* Tap-to-Focus Reticle */}
             {focusRing && (
               <div
@@ -2921,6 +3013,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       ['enableLineDetector', 'Hough Line'],
                       ['enableAnchorEdgeDetector', 'Mép giấy'],
                       ['enableTextRegionScoring', 'Nhận vùng chữ'],
+                      ['enableTopSheetStackIsolation', 'Tách tờ trên cùng'],
                       ['enableSubpixelCornerRefinement', 'Khóa góc 2D'],
                       ['enableTemporalTracking', 'Chống rung khung'],
                       ['enableAutoDenoise', 'Khử nhiễu tự động'],
