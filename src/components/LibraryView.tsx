@@ -8,6 +8,7 @@ import {
   FileText,
   Loader2,
   MoreHorizontal,
+  QrCode,
   Search,
   Share2,
   Trash2,
@@ -32,6 +33,8 @@ interface LibraryViewProps {
   onRenameDocument: (id: string, newName: string) => Promise<void>;
   onOpenToolWithDoc: (tool: ToolId, doc: SavedDocument) => void;
   onOpenInReader?: (doc: SavedDocument) => void;
+  onOpenP2P?: () => void;
+  onSendViaP2P?: (doc: SavedDocument) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -64,6 +67,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onRenameDocument,
   onOpenToolWithDoc,
   onOpenInReader,
+  onOpenP2P,
+  onSendViaP2P,
   onNotify,
 }) => {
   const [query, setQuery] = useState('');
@@ -181,7 +186,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             {documents.length} tệp · {formatBytes(totalSize)}
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center flex-wrap gap-2">
+          {onOpenP2P && (
+            <button
+              type="button"
+              onClick={onOpenP2P}
+              className="min-h-[44px] px-3.5 rounded-xl bg-[#E6F4EC] text-[#246A47] hover:bg-[#D5ECDF] text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <QrCode className="w-4 h-4 text-[#2F855A]" />
+              <span>Chuyển QR</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={importing}
@@ -363,6 +378,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   <Wrench className="w-4 h-4 text-[#2F855A]" />
                   <span>Công cụ</span>
                 </button>
+                {onSendViaP2P && (
+                  <button
+                    type="button"
+                    onClick={() => onSendViaP2P(doc)}
+                    aria-label="Gửi sang máy khác qua mã QR"
+                    title="Gửi sang điện thoại / máy tính qua mã QR"
+                    className="min-h-[42px] px-3 rounded-xl border border-[#DCE5D9] bg-[#FAFBF9] text-[#246A47] hover:bg-[#E6F4EC] text-xs font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <QrCode className="w-4 h-4 text-[#2F855A]" />
+                    <span className="hidden md:inline">Gửi QR</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => downloadBlob(doc.blob, doc.name)}

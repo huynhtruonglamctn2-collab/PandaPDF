@@ -4,10 +4,11 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookOpen, Camera, FolderOpen, LayoutGrid, LogOut, NotebookPen, Settings } from 'lucide-react';
+import { BookOpen, Camera, FolderOpen, LayoutGrid, LogOut, NotebookPen, QrCode, Settings } from 'lucide-react';
 import { CollaNoteStudio } from './components/CollaNoteStudio';
 import { LibraryView } from './components/LibraryView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { P2PTransferModal } from './components/P2PTransferModal';
 import { PandaImage } from './components/PandaImage';
 import { PdfBookReader } from './components/PdfBookReader';
 import { ScannerWorkspace } from './components/ScannerWorkspace';
@@ -66,6 +67,11 @@ export default function App() {
   const [readerInitialDoc, setReaderInitialDoc] = useState<SavedDocument | null>(null);
   const [toolReturnTab, setToolReturnTab] = useState<AppTab>('tools');
   const [pendingNotePayload, setPendingNotePayload] = useState<IncomingNotePayload | null>(null);
+
+  // Direct P2P QR / 6-digit Transfer modal state
+  const [p2pOpen, setP2pOpen] = useState(false);
+  const [p2pDocToSend, setP2pDocToSend] = useState<SavedDocument | null>(null);
+  const [p2pJoinCode, setP2pJoinCode] = useState<string | null>(null);
 
   const [documents, setDocuments] = useState<SavedDocument[]>([]);
   const [signatures, setSignatures] = useState<SavedSignature[]>(() => loadSignatures());
@@ -190,7 +196,29 @@ export default function App() {
         setScanDraftCount(draft.pages.length || 1);
       }
     });
+
+    // Deep-link auto-join when user scans a PandaPDF P2P QR code (?p2p=123456)
+    try {
+      const url = new URL(window.location.href);
+      const p2pParam = url.searchParams.get('p2p')?.replace(/\D/g, '') || '';
+      if (p2pParam.length === 6) {
+        setShowWelcome(false);
+        setP2pDocToSend(null);
+        setP2pJoinCode(p2pParam);
+        setP2pOpen(true);
+        url.searchParams.delete('p2p');
+        window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+      }
+    } catch {
+      // Ignore malformed URLs on file://
+    }
   }, [refreshDocuments]);
+
+  const openP2PModal = useCallback((docToSend?: SavedDocument | null) => {
+    setP2pJoinCode(null);
+    setP2pDocToSend(docToSend ?? null);
+    setP2pOpen(true);
+  }, []);
 
   const handleSaveDocument = useCallback(
     async (doc: SavedDocument) => {
@@ -471,8 +499,17 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: 1 Primary Action Button */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Primary Actions (Chuyển QR + Quét tài liệu) */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => openP2PModal(null)}
+              title="Chuyển file nhanh giữa Điện thoại & Máy tính (QR / 6 số)"
+              className="min-h-[36px] md:min-h-[42px] px-2.5 md:px-3.5 rounded-xl bg-[#E6F4EC] text-[#246A47] hover:bg-[#D5ECDF] active:scale-[0.98] text-xs md:text-sm font-bold transition-all whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+            >
+              <QrCode className="w-4 h-4 text-[#2F855A] shrink-0" />
+              <span className="hidden sm:inline">Chuyển QR</span>
+            </button>
             <button
               type="button"
               onClick={() => handleNavTab('scan')}
@@ -554,6 +591,8 @@ export default function App() {
             onRenameDocument={handleRenameDocument}
             onOpenToolWithDoc={handleOpenToolWithDoc}
             onOpenInReader={handleOpenInReader}
+            onOpenP2P={() => openP2PModal(null)}
+            onSendViaP2P={(doc) => openP2PModal(doc)}
             onNotify={notify}
           />
         )}
@@ -576,7 +615,7 @@ export default function App() {
       <footer className="hidden md:block border-t border-[#E2EAE0] bg-white/60">
         <div className="max-w-[1440px] mx-auto px-5 lg:px-6 py-2 flex items-center justify-between text-[11px] text-[#7E8D83]">
           <span>PandaPDF</span>
-          <span>{PDF24_TOOLS.length} công cụ PDF &amp; PPT · Ghi chú kiểu CollaNote</span>
+          <span>{PDF24_TOOLS.length} công cụ PDF &amp; PPT · Ghi chú kiểu CollaNote · Chuyển file P2P</span>
         </div>
       </footer>
 
@@ -674,6 +713,21 @@ export default function App() {
           {toast}
         </div>
       )}
+
+      <P2PTransferModal
+        open={p2pOpen}
+        onClose={() => {
+          setP2pOpen(false);
+          setP2pDocToSend(null);
+          setP2pJoinCode(null);
+        }}
+        documents={documents}
+        initialDocToSend={p2pDocToSend}
+        initialJoinCode={p2pJoinCode}
+        onReceiveDocument={handleSaveDocument}
+        onOpenDocument={handleOpenInReader}
+        onNotify={notify}
+      />
 
       <OfflineIndicator />
     </div>
