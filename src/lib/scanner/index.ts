@@ -5,3 +5,6 @@ export * from './documentDetector';
 export * from './perspectiveWarp';
 export * from './imageEnhancer';
 export * from './temporalTracker';
+export * from './cornerSnap';
+export * from './pageQuality';
+export * from './submitPresets';

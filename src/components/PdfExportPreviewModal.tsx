@@ -36,6 +36,8 @@ interface PdfExportPreviewModalProps {
   onChangeMargin: (v: MarginOption) => void;
   onChangeQuality: (v: number) => void;
   onChangeDpi: (v: PdfDpiOption) => void;
+  initialSearchablePdf?: boolean;
+  initialTargetMaxMb?: number;
   onBackToCapture?: () => void;
   onBackToEdit: (pageIndex?: number) => void;
   onBackToCropOriginal?: (pageIndex?: number) => void;
@@ -70,6 +72,8 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
   onChangeMargin,
   onChangeQuality,
   onChangeDpi,
+  initialSearchablePdf,
+  initialTargetMaxMb,
   onBackToCapture,
   onBackToEdit,
   onBackToCropOriginal,
@@ -82,7 +86,7 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
   const [buildError, setBuildError] = useState<string | null>(null);
   const [searchablePdf, setSearchablePdf] = useState(false);
   const [ocrStatusNote, setOcrStatusNote] = useState<string>('');
-  const [targetMaxMb, setTargetMaxMb] = useState<number>(0); // 0 = auto/unlimited, 1 / 2 / 5 MB for e-Gov/Email
+  const [targetMaxMb, setTargetMaxMb] = useState<number>(0); // 0 = auto/unlimited, 1 / 2 / 5 / 10 MB for e-Gov/Email
   const [targetNote, setTargetNote] = useState<string>('');
   const [smartNamingBusy, setSmartNamingBusy] = useState(false);
   const [smartNamingNote, setSmartNamingNote] = useState<string>('');
@@ -92,6 +96,16 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
   const buildSeqRef = useRef(0);
   const docTitleRef = useRef(docTitle);
   docTitleRef.current = docTitle;
+
+  useEffect(() => {
+    if (!open) return;
+    if (typeof initialSearchablePdf === 'boolean') {
+      setSearchablePdf(initialSearchablePdf);
+    }
+    if (typeof initialTargetMaxMb === 'number') {
+      setTargetMaxMb(initialTargetMaxMb);
+    }
+  }, [open, initialSearchablePdf, initialTargetMaxMb]);
 
   const handleSmartAutoName = async () => {
     if (!pages[0] || smartNamingBusy) return;

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   BookOpen,
@@ -27,6 +28,7 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  Magnet,
   Maximize2,
   MoreHorizontal,
   NotebookPen,
@@ -72,6 +74,15 @@ import {
   shrinkQuadInward,
   splitBookSpreadPage,
 } from '../lib/imageProcessing';
+import {
+  SUBMIT_PRESETS,
+  ScanPageQuality,
+  SubmitPresetId,
+  assessScanPageQuality,
+  getSubmitPreset,
+  prewarmCornerSnap,
+  snapCropCornerToPaper,
+} from '../lib/scanner';
 import { dataUrlToDpiJpegBlob, imagesToPdf } from '../lib/pdfEngine';
 import { PandaProgressBar, PandaProgressOverlay } from './PandaProgressBar';
 import { useBackHandler } from '../lib/appBackNav';
@@ -107,6 +118,7 @@ import {
 import { NextToolMatrixModal } from './NextToolMatrixModal';
 import { PandaImage } from './PandaImage';
 import { PdfExportPreviewModal } from './PdfExportPreviewModal';
+import { ScanPagesMatrixModal } from './ScanPagesMatrixModal';
 import { StepFlowBar, StepItem } from './StepFlowBar';
 
 interface ScannerWorkspaceProps {
@@ -429,6 +441,44 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const nativeCameraInputId = `${inputUid}-camera`;
   const deviceFileInputId = `${inputUid}-files`;
   const activePage = pages[activeIndex] ?? null;
+
+  // --- PDF Văn Phòng-inspired review upgrades -------------------------------------------
+  const draftCornersRef = useRef<Quad>(draftCorners);
+  draftCornersRef.current = draftCorners;
+  const activePageIdRef = useRef<string | null>(activePage?.id ?? null);
+  activePageIdRef.current = activePage?.id ?? null;
+  const [magneticSnap, setMagneticSnap] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('panda.scan.magneticSnap') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('panda.scan.magneticSnap', magneticSnap ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+  }, [magneticSnap]);
+  const [snapPulse, setSnapPulse] = useState<{ index: number; at: number } | null>(null);
+  useEffect(() => {
+    if (!snapPulse) return;
+    const t = window.setTimeout(() => setSnapPulse(null), 650);
+    return () => window.clearTimeout(t);
+  }, [snapPulse]);
+  const [matrixOpen, setMatrixOpen] = useState(false);
+  const [qualityMap, setQualityMap] = useState<Record<string, ScanPageQuality>>({});
+  const [submitPreset, setSubmitPreset] = useState<SubmitPresetId>(() => {
+    try {
+      const v = localStorage.getItem('panda.scan.submitPreset') as SubmitPresetId | null;
+      return v && SUBMIT_PRESETS.some((p) => p.id === v) ? v : 'custom';
+    } catch {
+      return 'custom';
+    }
+  });
+  const [presetSearchable, setPresetSearchable] = useState(false);
+  const [presetTargetMb, setPresetTargetMb] = useState<number>(0);
 
   const makeDefaultTitle = () => {
     const now = new Date();
@@ -2176,6 +2226,39 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     cropHistory.replacePresent(next);
   };
 
+  /**
+   * Magnetic Snap-to-Corner (learned from PDF Văn Phòng): when a corner handle is released near
+   * the real sheet corner, it auto-attaches exactly onto the point where both paper edges meet.
+   */
+  const handleCropPointerUp = () => {
+    const target = cropDragTarget;
+    setCropDragTarget(null);
+    if (!target || target.kind !== 'corner' || !magneticSnap || !activePage) return;
+    const pageId = activePage.id;
+    const releasedQuad = draftCornersRef.current.map((c) => ({ ...c })) as Quad;
+    const idx = target.index;
+    void snapCropCornerToPaper(activePage.originalDataUrl, releasedQuad, idx).then((res) => {
+      if (!res.snapped || res.distancePx < 0.6) return;
+      // Ignore if user already switched page or kept dragging in the meantime
+      if (activePageIdRef.current !== pageId) return;
+      const cur = draftCornersRef.current[idx];
+      if (Math.abs(cur.x - releasedQuad[idx].x) > 1e-4 || Math.abs(cur.y - releasedQuad[idx].y) > 1e-4) return;
+      cropHistory.replacePresent((prev) => {
+        const nextQuad = prev.map((c) => ({ ...c })) as Quad;
+        nextQuad[idx] = res.point;
+        return nextQuad;
+      });
+      setSnapPulse({ index: idx, at: Date.now() });
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(12);
+        } catch {
+          /* ignore */
+        }
+      }
+    });
+  };
+
   const applyPerspectiveCrop = async (advanceToNextPage = false) => {
     if (!activePage) return;
     await updateActivePage({ corners: draftCorners });
@@ -2226,6 +2309,151 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       setStudioOpen(false);
     }
     onNotify('Đã xóa trang khỏi phiên quét.');
+  };
+
+  // Pre-warm gradient field for instant Magnetic Snap-to-Corner as soon as Crop mode opens
+  useEffect(() => {
+    if (isCropping && magneticSnap && activePage?.originalDataUrl) {
+      prewarmCornerSnap(activePage.originalDataUrl);
+    }
+  }, [isCropping, magneticSnap, activePage?.originalDataUrl]);
+
+  // Background per-page quality assessment ("Nên chụp lại" for blur/glare/dark/low-res)
+  const qualitySigRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    let cancelled = false;
+    const activeIds = new Set(pages.map((p) => p.id));
+    for (const id of Array.from(qualitySigRef.current.keys())) {
+      if (!activeIds.has(id)) {
+        qualitySigRef.current.delete(id);
+      }
+    }
+    const queue = pages.filter((p) => {
+      const sig = `${p.originalDataUrl.length}:${p.corners.map((c) => `${c.x.toFixed(3)},${c.y.toFixed(3)}`).join(';')}`;
+      return qualitySigRef.current.get(p.id) !== sig;
+    });
+    if (queue.length === 0) return;
+
+    (async () => {
+      for (const p of queue) {
+        if (cancelled) return;
+        const sig = `${p.originalDataUrl.length}:${p.corners.map((c) => `${c.x.toFixed(3)},${c.y.toFixed(3)}`).join(';')}`;
+        try {
+          const result = await assessScanPageQuality(p.originalDataUrl, p.corners);
+          if (cancelled) return;
+          qualitySigRef.current.set(p.id, sig);
+          setQualityMap((prev) => ({ ...prev, [p.id]: result }));
+        } catch {
+          /* ignore broken image */
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pages]);
+
+  const handleReorderPages = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= pages.length || toIdx >= pages.length) return;
+    pushScanHistory();
+    setPages((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+    setActiveIndex(toIdx);
+  };
+
+  const handleRotatePageAt = async (idx: number) => {
+    const target = pages[idx];
+    if (!target) return;
+    pushScanHistory();
+    const updated: ScanPage = { ...target, rotation: (target.rotation + 90) % 360 };
+    setIsProcessing(true);
+    try {
+      const processed = await processScanPage({
+        originalDataUrl: updated.originalDataUrl,
+        corners: updated.corners,
+        filter: updated.filter,
+        inkLayer: updated.inkLayer,
+        brightness: updated.brightness,
+        contrast: updated.contrast,
+        sharpness: updated.sharpness ?? 60,
+        rotation: updated.rotation,
+        skewAngle: updated.skewAngle ?? 0,
+        eraseStrokes: updated.eraseStrokes,
+        autoTrimBorder: updated.autoTrimBorder ?? true,
+        aspectPreset: updated.aspectPreset ?? 'auto',
+        detectionMode: updated.detectionMode ?? resolveDetectionMode(mode),
+        autoDenoise: updated.autoDenoise ?? cvFlagsRef.current.enableAutoDenoise,
+      });
+      updated.processedDataUrl = processed.dataUrl;
+      updated.width = processed.width;
+      updated.height = processed.height;
+      setPages((prev) => prev.map((p, i) => (i === idx ? updated : p)));
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleDeletePageAt = (idx: number) => {
+    if (idx < 0 || idx >= pages.length) return;
+    pushScanHistory();
+    const remaining = pages.length - 1;
+    setPages((prev) => prev.filter((_, i) => i !== idx));
+    setActiveIndex((cur) => Math.max(0, Math.min(cur > idx ? cur - 1 : cur, Math.max(0, remaining - 1))));
+    if (remaining === 0) {
+      setStudioOpen(false);
+      setMatrixOpen(false);
+    }
+    onNotify(`Đã xóa Trang ${idx + 1}.`);
+  };
+
+  const handleRetakePageAt = (idx: number) => {
+    const target = pages[idx];
+    if (!target) return;
+    retakePageIdRef.current = target.id;
+    setRetakePageIndex(idx);
+    setActiveIndex(idx);
+    setMatrixOpen(false);
+    setActiveDrawer('none');
+    setIsCropping(false);
+    setIsErasing(false);
+    setCompareOriginal(false);
+    startCamera('environment', undefined, true);
+    onNotify(`Đang chụp lại Trang ${idx + 1} — chụp 1 ảnh để thay thế.`);
+  };
+
+  const handleSelectSubmitPreset = async (presetId: SubmitPresetId) => {
+    setSubmitPreset(presetId);
+    try {
+      localStorage.setItem('panda.scan.submitPreset', presetId);
+    } catch {
+      /* ignore */
+    }
+    const preset = getSubmitPreset(presetId);
+    if (preset.dpi !== undefined) setDpi(preset.dpi);
+    if (preset.pageSize !== undefined) setPageSize(preset.pageSize);
+    if (preset.quality !== undefined) setQuality(preset.quality);
+    if (preset.targetMb !== undefined) setPresetTargetMb(preset.targetMb);
+    if (preset.searchable !== undefined) setPresetSearchable(preset.searchable);
+    if (preset.style && pages.length > 0) {
+      const targetFilter: FilterPreset =
+        preset.style === 'bw'
+          ? 'bw'
+          : preset.style === 'gray'
+          ? 'gray-clean'
+          : preset.style === 'original'
+          ? 'original'
+          : 'whiten';
+      const needsReprocess = pages.some((p) => p.filter !== targetFilter);
+      if (needsReprocess) {
+        await applyFilterToAllPages(targetFilter);
+      }
+    }
+    onNotify(`Đã áp dụng chuẩn "${preset.label}" (${preset.short}).`);
   };
 
   const handleSaveCurrentImage = async () => {
@@ -3611,33 +3839,55 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
 
           {/* Clickable Scanned Pages Filmstrip */}
           <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
-            {pages.map((p, idx) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => {
-                  setActiveIndex(idx);
-                  setStudioOpen(true);
-                  setActiveDrawer('filters');
-                }}
-                className={`relative shrink-0 w-14 h-20 rounded-xl overflow-hidden border-2 bg-white transition-all ${
-                  idx === activeIndex ? 'border-[#2F855A]' : 'border-[#DCE5D9] hover:border-[#2F855A]/60'
-                }`}
-              >
-                <img
-                  src={p.processedDataUrl}
-                  alt={`Trang ${idx + 1}`}
-                  className="w-full h-full object-contain bg-white"
-                />
-                <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 text-white text-[10px] font-mono tabular-nums px-1">
-                  {idx + 1}
-                </span>
-              </button>
-            ))}
+            {pages.map((p, idx) => {
+              const q = qualityMap[p.id];
+              const warn = q && !q.ok;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveIndex(idx);
+                    setStudioOpen(true);
+                    setActiveDrawer('filters');
+                  }}
+                  title={warn ? `Nên chụp lại: ${q.issues.map((i) => i.label).join(', ')}` : `Trang ${idx + 1}`}
+                  className={`relative shrink-0 w-14 h-20 rounded-xl overflow-hidden border-2 bg-white transition-all ${
+                    warn
+                      ? 'border-amber-500'
+                      : idx === activeIndex
+                      ? 'border-[#2F855A]'
+                      : 'border-[#DCE5D9] hover:border-[#2F855A]/60'
+                  }`}
+                >
+                  <img
+                    src={p.processedDataUrl}
+                    alt={`Trang ${idx + 1}`}
+                    className="w-full h-full object-contain bg-white"
+                  />
+                  {warn && (
+                    <span className="absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-amber-500 text-black flex items-center justify-center shadow">
+                      <AlertTriangle className="w-2.5 h-2.5" />
+                    </span>
+                  )}
+                  <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 text-white text-[10px] font-mono tabular-nums px-1">
+                    {idx + 1}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           {/* Primary Forward Step Actions */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-1 border-t border-[#EEF3EC]">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-1 border-t border-[#EEF3EC] flex-wrap">
+            <button
+              type="button"
+              onClick={() => setMatrixOpen(true)}
+              className="min-h-[44px] px-4 rounded-xl border border-[#2F855A] bg-[#E8F8EF] text-[#14532D] text-xs sm:text-sm font-extrabold hover:bg-[#D5F2E2] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <LayoutGrid className="w-4 h-4 text-[#2F855A]" />
+              <span>Ma trận trang ({pages.length})</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -3908,6 +4158,18 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       type="button"
                       onClick={() => {
                         setActiveDrawer('none');
+                        setMatrixOpen(true);
+                      }}
+                      title="Xem ma trận toàn bộ các trang đang scan"
+                      className="min-h-[38px] px-2.5 rounded-xl bg-white/10 hover:bg-white/18 text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <LayoutGrid className="w-4 h-4 text-[#4ADE80] shrink-0" />
+                      <span className="hidden md:inline">Ma trận ({pages.length})</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveDrawer('none');
                         setZoomed(false);
                         openCropEditor();
                       }}
@@ -4047,13 +4309,29 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             {isCropping ? (
               /* Full Original-Photo 4-Corner & 4-Edge Perspective Cropper (No handle clipping, dark outside mask, 3x3 guide grid, loupe) */
               <div className="flex flex-col items-center justify-center gap-2 p-4 sm:p-6">
-                <div className="text-[11px] font-semibold text-white/75 text-center">
-                  Kéo 4 chấm tròn (góc) hoặc 4 thanh ngang/dọc (mép cạnh) để chọn vùng xuất PDF
+                <div className="flex items-center justify-center gap-2 flex-wrap text-[11px] font-semibold text-white/80 text-center">
+                  <span>
+                    {magneticSnap
+                      ? 'Kéo chấm tới gần góc giấy rồi thả — máy tự bám sát vào góc'
+                      : 'Kéo 4 chấm tròn (góc) hoặc 4 thanh (mép cạnh) để chọn vùng xuất PDF'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setMagneticSnap((v) => !v)}
+                    className={`min-h-[26px] px-2.5 rounded-full text-[11px] font-bold inline-flex items-center gap-1 border transition-colors ${
+                      magneticSnap
+                        ? 'bg-[#2F855A]/30 border-[#4ADE80]/80 text-[#86EFAC]'
+                        : 'bg-white/8 border-white/15 text-white/60 hover:text-white'
+                    }`}
+                  >
+                    <Magnet className="w-3 h-3" />
+                    <span>Nam châm góc: {magneticSnap ? 'Bật' : 'Tắt'}</span>
+                  </button>
                 </div>
                 <div
                   ref={cropBoxRef}
                   onPointerMove={handleCropPointerMove}
-                  onPointerUp={() => setCropDragTarget(null)}
+                  onPointerUp={handleCropPointerUp}
                   onPointerCancel={() => setCropDragTarget(null)}
                   className="relative mx-auto w-fit select-none touch-none shadow-2xl"
                 >
@@ -4250,7 +4528,16 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       }}
                       className="absolute -translate-x-1/2 -translate-y-1/2 w-12 h-12 flex items-center justify-center cursor-grab active:cursor-grabbing z-20"
                     >
-                      <span className="w-6 h-6 rounded-full bg-[#2F855A] border-[3px] border-white shadow-md" />
+                      {snapPulse?.index === idx && (
+                        <span className="absolute w-11 h-11 rounded-full border-2 border-[#4ADE80] animate-ping pointer-events-none" />
+                      )}
+                      <span
+                        className={`w-6 h-6 rounded-full border-[3px] border-white shadow-md transition-transform ${
+                          snapPulse?.index === idx
+                            ? 'bg-[#4ADE80] scale-125'
+                            : 'bg-[#2F855A]'
+                        }`}
+                      />
                     </button>
                   ))}
                 </div>
@@ -5097,6 +5384,17 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <button
                       type="button"
+                      onClick={() => {
+                        setActiveDrawer('none');
+                        setMatrixOpen(true);
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-[#2F855A] hover:bg-[#276749] text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                      <span>Ma trận đầy đủ</span>
+                    </button>
+                    <button
+                      type="button"
                       disabled={activeIndex === 0}
                       onClick={() => movePage(-1)}
                       className="min-h-[34px] px-2.5 rounded-lg bg-white/10 text-xs font-semibold disabled:opacity-35 inline-flex items-center gap-1 whitespace-nowrap"
@@ -5537,6 +5835,75 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         </div>
       )}
 
+      {/* PDF Văn Phòng-style Full-Session Scanned Pages Matrix + Sidebar Presets */}
+      <ScanPagesMatrixModal
+        open={matrixOpen}
+        pages={pages}
+        activeIndex={activeIndex}
+        qualityMap={qualityMap}
+        docTitle={docTitle}
+        pageSize={pageSize}
+        dpi={dpi}
+        quality={quality}
+        submitPreset={submitPreset}
+        searchablePdf={presetSearchable}
+        targetMaxMb={presetTargetMb}
+        canUndo={scanUndoStack.length > 0}
+        isProcessing={isProcessing}
+        onClose={() => setMatrixOpen(false)}
+        onSelectPageForEdit={(idx) => {
+          setMatrixOpen(false);
+          setActiveIndex(idx);
+          setStudioOpen(true);
+          setIsCropping(false);
+          setActiveDrawer('filters');
+        }}
+        onOpenCropForPage={(idx) => {
+          setMatrixOpen(false);
+          setStudioOpen(true);
+          openCropEditorForPage(idx);
+        }}
+        onRetakePage={handleRetakePageAt}
+        onRotatePage={handleRotatePageAt}
+        onDeletePage={handleDeletePageAt}
+        onReorderPages={handleReorderPages}
+        onAddFromCamera={() => {
+          setMatrixOpen(false);
+          startCamera('environment', undefined, true);
+        }}
+        onAddFromNativeCamera={() => {
+          setMatrixOpen(false);
+          const input = document.getElementById(nativeCameraInputId) as HTMLInputElement | null;
+          input?.click();
+        }}
+        onAddFromGallery={() => {
+          setMatrixOpen(false);
+          setImportPickerOpen(true);
+        }}
+        onOpenIdCardMode={() => {
+          setMatrixOpen(false);
+          setStudioOpen(false);
+          setMode('id-card');
+        }}
+        onUndo={handleScanUndo}
+        onClearAll={() => {
+          setMatrixOpen(false);
+          void handleDiscardActiveDraft();
+        }}
+        onChangeDocTitle={setDocTitle}
+        onChangePageSize={setPageSize}
+        onChangeDpi={setDpi}
+        onChangeQuality={setQuality}
+        onChangeSubmitPreset={handleSelectSubmitPreset}
+        onApplyCoreStyleToAll={applyFilterToAllPages}
+        onChangeSearchablePdf={setPresetSearchable}
+        onChangeTargetMaxMb={setPresetTargetMb}
+        onProceedExport={() => {
+          setMatrixOpen(false);
+          setShowExportPreview(true);
+        }}
+      />
+
       {/* Interactive Compiled PDF Export Preview Modal (Step 3: Review & Export PDF) */}
       <PdfExportPreviewModal
         open={showExportPreview}
@@ -5547,6 +5914,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         margin={margin}
         quality={quality}
         dpi={dpi}
+        initialSearchablePdf={presetSearchable}
+        initialTargetMaxMb={presetTargetMb}
         onChangeDocTitle={setDocTitle}
         onChangePageSize={setPageSize}
         onChangeOrientation={setOrientation}
