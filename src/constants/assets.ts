@@ -265,10 +265,18 @@ export const PDF24_TOOLS: ToolDefinition[] = [
     accentBg: 'bg-[#FBEAE6]',
     accentText: 'text-[#8C3B2B]',
   },
+  {
+    id: 'table-to-excel',
+    title: 'Quét bảng sang Excel',
+    shortDesc: 'Nhận diện hàng/cột trên phiếu xuất kho, bảng kê, hóa đơn → sửa nhanh & xuất .xlsx / .csv / Google Sheets.',
+    category: 'convert',
+    accentBg: 'bg-[#E6F4EC]',
+    accentText: 'text-[#246A47]',
+  },
 ];
 
 export const TOOL_CATEGORIES: { id: ToolCategory; label: string }[] = [
-  { id: 'all', label: 'Tất cả (32)' },
+  { id: 'all', label: 'Tất cả (33)' },
   { id: 'favorites', label: 'Đã ghim' },
   { id: 'scan', label: 'Quét & OCR' },
   { id: 'edit', label: 'Biên tập PDF' },

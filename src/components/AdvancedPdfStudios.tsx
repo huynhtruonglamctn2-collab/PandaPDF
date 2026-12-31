@@ -1310,11 +1310,14 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
   const [pagePreview, setPagePreview] = useState<string | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
 
-  const [boxColor, setBoxColor] = useState<'#000000' | '#FFFFFF'>('#000000');
+  const [boxColor, setBoxColor] = useState<'#000000' | '#FFFFFF' | 'pixelate'>('#000000');
+  const [redactTool, setRedactTool] = useState<'brush' | 'rect'>('brush');
+  const [brushSize, setBrushSize] = useState<number>(0.026);
   const boxesHistory = useHistoryState<RedactionBox[]>([], 60);
   const boxes = boxesHistory.state;
   const setBoxes = boxesHistory.set;
   const [dragBox, setDragBox] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
+  const [activeBrushPts, setActiveBrushPts] = useState<{ x: number; y: number }[] | null>(null);
   const [processing, setProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
 
@@ -1391,8 +1394,8 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
       const out = await applyRedactionsToPdf(pdfBlob, boxes, (p) => setProgress(p));
       await onResultPdf(
         out,
-        `${pdfName.replace(/\.pdf$/i, '')}-boi-den.pdf`,
-        `Đã che vĩnh viễn ${boxes.length} vùng thông tin nhạy cảm`
+        `${pdfName.replace(/\.pdf$/i, '')}-che-thong-tin.pdf`,
+        `Đã xóa vĩnh viễn pixel & lớp chữ của ${boxes.length} vùng thông tin nhạy cảm`
       );
     } catch (e) {
       onNotify(e instanceof Error ? e.message : 'Lỗi khi bôi đen PDF.');
@@ -1411,8 +1414,8 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
         const out = await applyRedactionsToPdf(pdfBlob, boxes, (p) => setProgress(p));
         onChainNextTool(
           out,
-          `${pdfName.replace(/\.pdf$/i, '')}-boi-den.pdf`,
-          `Đã che vĩnh viễn ${boxes.length} vùng thông tin nhạy cảm`
+          `${pdfName.replace(/\.pdf$/i, '')}-che-thong-tin.pdf`,
+          `Đã xóa vĩnh viễn pixel & lớp chữ của ${boxes.length} vùng thông tin nhạy cảm`
         );
       } else {
         onChainNextTool(pdfBlob, pdfName || 'tai-lieu.pdf');
@@ -1442,7 +1445,10 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
         <div className="w-11 h-11 rounded-xl bg-[#FBEAE6] text-[#8C3B2B] flex items-center justify-center mx-auto">
           <EyeOff className="w-5 h-5" />
         </div>
-        <h3 className="text-base font-extrabold text-[#1C2420]">Chọn tệp PDF</h3>
+        <h3 className="text-base font-extrabold text-[#1C2420]">Che thông tin nhạy cảm thật sự (PDF Redaction)</h3>
+        <p className="text-xs text-[#56655C] max-w-md mx-auto">
+          Quét ngón tay hoặc kéo khung bôi đen số CCCD, số tài khoản, đơn giá, chữ ký — xóa vĩnh viễn toàn bộ pixel và lớp văn bản gốc bên dưới, không thể khôi phục khi gửi qua Zalo/Email.
+        </p>
         <div className="flex flex-wrap justify-center gap-3">
           <button
             type="button"
@@ -1465,6 +1471,8 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
   }
 
   const pageBoxes = boxes.filter((b) => b.pageNumber === pageNum);
+  const brushColorVisual = (c: RedactionBox['color']) =>
+    c === 'pixelate' ? 'rgba(47, 59, 53, 0.82)' : c;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -1487,7 +1495,9 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
               <span>Đổi tệp</span>
             </button>
             <span className="text-xs font-semibold text-[#56655C] truncate">
-              Kéo vẽ khung che thông tin trên trang
+              {redactTool === 'brush'
+                ? 'Quét ngón tay trực tiếp lên số CCCD / TK / đơn giá cần xóa'
+                : 'Kéo vẽ khung chữ nhật che thông tin trên trang'}
             </span>
           </div>
           <div className="flex items-center gap-1.5">
@@ -1522,14 +1532,53 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
                 const pt = getNorm(e);
-                setDragBox({ x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
+                if (redactTool === 'brush') {
+                  setActiveBrushPts([pt]);
+                } else {
+                  setDragBox({ x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y });
+                }
               }}
               onPointerMove={(e) => {
-                if (!dragBox) return;
                 const pt = getNorm(e);
-                setDragBox((prev) => (prev ? { ...prev, x1: pt.x, y1: pt.y } : null));
+                if (redactTool === 'brush') {
+                  if (!activeBrushPts) return;
+                  const last = activeBrushPts[activeBrushPts.length - 1];
+                  if (Math.hypot(pt.x - last.x, pt.y - last.y) >= 0.004) {
+                    setActiveBrushPts((prev) => (prev ? [...prev, pt] : [pt]));
+                  }
+                } else {
+                  if (!dragBox) return;
+                  setDragBox((prev) => (prev ? { ...prev, x1: pt.x, y1: pt.y } : null));
+                }
               }}
               onPointerUp={() => {
+                if (redactTool === 'brush') {
+                  if (activeBrushPts && activeBrushPts.length > 0) {
+                    const xs = activeBrushPts.map((p) => p.x);
+                    const ys = activeBrushPts.map((p) => p.y);
+                    const x0 = Math.max(0, Math.min(...xs) - brushSize);
+                    const y0 = Math.max(0, Math.min(...ys) - brushSize);
+                    const x1 = Math.min(1, Math.max(...xs) + brushSize);
+                    const y1 = Math.min(1, Math.max(...ys) + brushSize);
+                    setBoxes((prev) => [
+                      ...prev,
+                      {
+                        id: `red_b_${Date.now()}`,
+                        pageNumber: pageNum,
+                        kind: 'brush',
+                        xNorm: x0,
+                        yNorm: y0,
+                        wNorm: x1 - x0,
+                        hNorm: y1 - y0,
+                        points: activeBrushPts,
+                        brushRadiusNorm: brushSize,
+                        color: boxColor,
+                      },
+                    ]);
+                  }
+                  setActiveBrushPts(null);
+                  return;
+                }
                 if (dragBox) {
                   const xNorm = Math.min(dragBox.x0, dragBox.x1);
                   const yNorm = Math.min(dragBox.y0, dragBox.y1);
@@ -1541,6 +1590,7 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
                       {
                         id: `red_${Date.now()}`,
                         pageNumber: pageNum,
+                        kind: 'rect',
                         xNorm,
                         yNorm,
                         wNorm,
@@ -1555,19 +1605,73 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
               className="relative w-fit max-w-full touch-none select-none cursor-crosshair rounded-lg overflow-hidden shadow-sm bg-white"
             >
               <img src={pagePreview} alt={`Trang ${pageNum}`} draggable={false} className="max-h-[620px] w-auto block pointer-events-none" />
-              {pageBoxes.map((b) => (
-                <div
-                  key={b.id}
-                  style={{
-                    left: `${b.xNorm * 100}%`,
-                    top: `${b.yNorm * 100}%`,
-                    width: `${b.wNorm * 100}%`,
-                    height: `${b.hNorm * 100}%`,
-                    backgroundColor: b.color,
-                  }}
-                  className="absolute border border-red-500/80 pointer-events-none"
-                />
-              ))}
+              {/* Rectangular redactions */}
+              {pageBoxes
+                .filter((b) => b.kind !== 'brush')
+                .map((b) => (
+                  <div
+                    key={b.id}
+                    style={{
+                      left: `${b.xNorm * 100}%`,
+                      top: `${b.yNorm * 100}%`,
+                      width: `${b.wNorm * 100}%`,
+                      height: `${b.hNorm * 100}%`,
+                      backgroundColor: b.color === 'pixelate' ? 'rgba(30, 41, 36, 0.78)' : b.color,
+                      backgroundImage:
+                        b.color === 'pixelate'
+                          ? 'repeating-conic-gradient(#4B5563 0% 25%, #9CA3AF 0% 50%)'
+                          : undefined,
+                      backgroundSize: b.color === 'pixelate' ? '10px 10px' : undefined,
+                    }}
+                    className="absolute border border-red-500/80 pointer-events-none"
+                  />
+                ))}
+              {/* Freehand finger-swipe brush redactions */}
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="absolute inset-0 w-full h-full pointer-events-none"
+              >
+                {pageBoxes
+                  .filter((b) => b.kind === 'brush' && b.points && b.points.length > 0)
+                  .map((b) => {
+                    const pts = b.points!;
+                    const strokeW = (b.brushRadiusNorm ?? 0.026) * 200;
+                    if (pts.length === 1) {
+                      return (
+                        <circle
+                          key={b.id}
+                          cx={pts[0].x * 100}
+                          cy={pts[0].y * 100}
+                          r={strokeW * 0.5}
+                          fill={brushColorVisual(b.color)}
+                        />
+                      );
+                    }
+                    return (
+                      <polyline
+                        key={b.id}
+                        fill="none"
+                        stroke={brushColorVisual(b.color)}
+                        strokeWidth={strokeW}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        points={pts.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                      />
+                    );
+                  })}
+                {activeBrushPts && activeBrushPts.length > 0 && (
+                  <polyline
+                    fill="none"
+                    stroke={brushColorVisual(boxColor)}
+                    strokeWidth={brushSize * 200}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeOpacity={0.85}
+                    points={activeBrushPts.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                  />
+                )}
+              </svg>
               {dragBox && (
                 <div
                   style={{
@@ -1575,7 +1679,7 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
                     top: `${Math.min(dragBox.y0, dragBox.y1) * 100}%`,
                     width: `${Math.abs(dragBox.x1 - dragBox.x0) * 100}%`,
                     height: `${Math.abs(dragBox.y1 - dragBox.y0) * 100}%`,
-                    backgroundColor: boxColor,
+                    backgroundColor: boxColor === 'pixelate' ? 'rgba(30, 41, 36, 0.78)' : boxColor,
                   }}
                   className="absolute opacity-80 border border-red-500 pointer-events-none"
                 />
@@ -1586,26 +1690,88 @@ export const PdfRedactStudio: React.FC<StudioCommonProps> = ({
       </div>
 
       <div className="lg:col-span-4 bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
-        <div className="text-sm font-extrabold text-[#1C2420]">Cấu hình bôi đen vĩnh viễn</div>
-        <div className="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={() => setBoxColor('#000000')}
-            className={`min-h-[42px] rounded-xl text-xs font-semibold ${
-              boxColor === '#000000' ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
-            }`}
-          >
-            Bôi đen đặc
-          </button>
-          <button
-            type="button"
-            onClick={() => setBoxColor('#FFFFFF')}
-            className={`min-h-[42px] rounded-xl text-xs font-semibold ${
-              boxColor === '#FFFFFF' ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC]'
-            }`}
-          >
-            Xóa trắng nền
-          </button>
+        <div className="space-y-1">
+          <div className="text-sm font-extrabold text-[#1C2420]">Che thông tin vĩnh viễn</div>
+          <div className="text-[11px] font-semibold text-[#8C3B2B] bg-[#FDF2F0] border border-[#F3D2CA] rounded-xl px-2.5 py-1.5">
+            Xóa hẳn pixel gốc &amp; lớp chữ bên dưới (không thể copy hay bóc lớp che khi gửi Zalo/Email).
+          </div>
+        </div>
+
+        {/* Tool mode: Finger Brush vs Rectangle */}
+        <div className="space-y-1.5">
+          <div className="text-xs font-bold text-[#56655C]">Cách bôi che</div>
+          <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#EEF3EC] rounded-xl">
+            <button
+              type="button"
+              onClick={() => setRedactTool('brush')}
+              className={`min-h-[38px] rounded-lg text-xs font-bold transition-all ${
+                redactTool === 'brush' ? 'bg-white text-[#1C2420] shadow-xs' : 'text-[#56655C]'
+              }`}
+            >
+              Quét ngón tay
+            </button>
+            <button
+              type="button"
+              onClick={() => setRedactTool('rect')}
+              className={`min-h-[38px] rounded-lg text-xs font-bold transition-all ${
+                redactTool === 'rect' ? 'bg-white text-[#1C2420] shadow-xs' : 'text-[#56655C]'
+              }`}
+            >
+              Kéo khung vuông
+            </button>
+          </div>
+        </div>
+
+        {redactTool === 'brush' && (
+          <label className="block space-y-1">
+            <div className="flex justify-between text-xs text-[#56655C]">
+              <span>Độ dày nét quét</span>
+              <span className="font-mono font-semibold text-[#1C2420]">{Math.round(brushSize * 1000)}</span>
+            </div>
+            <input
+              type="range"
+              min={0.012}
+              max={0.055}
+              step={0.002}
+              value={brushSize}
+              onChange={(e) => setBrushSize(Number(e.target.value))}
+              className="w-full accent-[#2F855A]"
+            />
+          </label>
+        )}
+
+        {/* Style: Black / White / Irreversible Pixelate */}
+        <div className="space-y-1.5">
+          <div className="text-xs font-bold text-[#56655C]">Kiểu hủy pixel</div>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={() => setBoxColor('#000000')}
+              className={`min-h-[40px] rounded-xl text-xs font-bold ${
+                boxColor === '#000000' ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC] text-[#1C2420]'
+              }`}
+            >
+              Bôi đen
+            </button>
+            <button
+              type="button"
+              onClick={() => setBoxColor('#FFFFFF')}
+              className={`min-h-[40px] rounded-xl text-xs font-bold ${
+                boxColor === '#FFFFFF' ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC] text-[#1C2420]'
+              }`}
+            >
+              Xóa trắng
+            </button>
+            <button
+              type="button"
+              onClick={() => setBoxColor('pixelate')}
+              className={`min-h-[40px] rounded-xl text-xs font-bold ${
+                boxColor === 'pixelate' ? 'bg-[#1C2420] text-white' : 'bg-[#EEF3EC] text-[#1C2420]'
+              }`}
+            >
+              Khảm mờ
+            </button>
+          </div>
         </div>
 
         <div className="text-xs text-[#56655C] tabular-nums">

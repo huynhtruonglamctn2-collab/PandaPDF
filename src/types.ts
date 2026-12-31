@@ -32,7 +32,8 @@ export type ToolId =
   | 'pdf-to-word'
   | 'resize-pdf'
   | 'remove-blank-pages'
-  | 'flatten-pdf';
+  | 'flatten-pdf'
+  | 'table-to-excel';
 
 export type ToolCategory = 'all' | 'favorites' | 'scan' | 'edit' | 'convert' | 'security';
 
@@ -118,7 +119,7 @@ export interface ScanPage {
   inkLayer?: InkLayerOptions;
   brightness: number; // -40..40
   contrast: number; // -40..40
-  sharpness?: number; // 0..100 (default 60)
+  sharpness?: number; // 0..100 (default 68)
   rotation: number; // 0, 90, 180, 270
   skewAngle?: number; // fine auto-deskew angle in degrees (-8..+8)
   eraseStrokes?: ScanEraseStroke[]; // CamScanner-style Magic Eraser (finger/stain removal)
@@ -131,7 +132,14 @@ export interface ScanPage {
   label?: string;
 }
 
-export type DocCategory = 'Tài liệu' | 'CCCD / Thẻ' | 'Hóa đơn' | 'Đã xử lý';
+export type DocCategory =
+  | 'Tài liệu'
+  | 'Hóa đơn'
+  | 'Hợp đồng'
+  | 'Kho vận'
+  | 'CCCD / Thẻ'
+  | 'Ghi chú'
+  | 'Đã xử lý';
 
 export interface SavedDocument {
   id: string;

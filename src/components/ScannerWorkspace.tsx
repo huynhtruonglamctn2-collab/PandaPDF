@@ -1991,7 +1991,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         inkLayer: activePage.inkLayer,
         brightness: activePage.brightness,
         contrast: activePage.contrast,
-        sharpness: activePage.sharpness ?? 60,
+        sharpness: activePage.sharpness ?? 68,
         rotation: activePage.rotation,
       });
       const leftPage: ScanPage = {
@@ -2489,11 +2489,13 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
     compiledBlob: Blob,
     cleanFileName: string,
     finalPageCount?: number,
-    firstThumb?: string
+    firstThumb?: string,
+    extraMeta?: { category?: DocCategory; ocrText?: string }
   ) => {
     if (pages.length === 0) return;
     const category: DocCategory =
-      mode === 'id-card' ? 'CCCD / Thẻ' : mode === 'receipt' ? 'Hóa đơn' : 'Tài liệu';
+      extraMeta?.category ??
+      (mode === 'id-card' ? 'CCCD / Thẻ' : mode === 'receipt' ? 'Hóa đơn' : 'Tài liệu');
 
     const docRecord: SavedDocument = {
       id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2505,6 +2507,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       updatedAt: Date.now(),
       thumbnailDataUrl: firstThumb || pages[0].processedDataUrl,
       blob: compiledBlob,
+      ocrText: extraMeta?.ocrText,
     };
 
     if (preferences.autoSaveToLibrary) {

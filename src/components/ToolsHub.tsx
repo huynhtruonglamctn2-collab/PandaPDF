@@ -33,6 +33,7 @@ import {
   ShieldCheck,
   Stamp,
   Star,
+  Table2,
   Trash2,
   Unlock,
 } from 'lucide-react';
@@ -81,6 +82,7 @@ export const TOOL_ICONS: Record<ToolId, React.ComponentType<{ className?: string
   'resize-pdf': Maximize2,
   'remove-blank-pages': Eraser,
   'flatten-pdf': ShieldCheck,
+  'table-to-excel': Table2,
 };
 
 export const ToolsHub: React.FC<ToolsHubProps> = ({

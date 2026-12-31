@@ -133,6 +133,32 @@ export async function renameDocument(id: string, newName: string): Promise<void>
   });
 }
 
+export async function updateDocumentMeta(
+  id: string,
+  patch: Partial<Pick<SavedDocument, 'name' | 'category' | 'ocrText'>>
+): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_DOCS, 'readwrite');
+    const store = tx.objectStore(STORE_DOCS);
+    const getReq = store.get(id);
+    getReq.onsuccess = () => {
+      const existing = getReq.result as SavedDocument | undefined;
+      if (!existing) {
+        resolve();
+        return;
+      }
+      store.put({
+        ...existing,
+        ...patch,
+        updatedAt: Date.now(),
+      });
+    };
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 export async function clearAllDocuments(): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {

@@ -30,6 +30,7 @@ import {
   Save,
   Scissors,
   Share2,
+  Stamp,
   Trash2,
   Undo2,
   Unlock,
@@ -54,6 +55,7 @@ import {
   buildCutPointGroups,
   buildFixedChunkGroups,
   compressPdfSmart,
+  compressPdfToTargetSize,
   extractImagesFromPdf,
   formatPageIndicesLabel,
   getPdfPageCount,
@@ -93,6 +95,8 @@ import {
   PdfRedactStudio,
 } from './AdvancedPdfStudios';
 import { NewPdfToolStudios } from './NewPdfToolStudios';
+import { TableToExcelStudio } from './TableToExcelStudio';
+import { OFFICE_STAMP_PRESETS, renderOfficeStampPng } from '../lib/stampGenerator';
 import { NextToolMatrixModal } from './NextToolMatrixModal';
 import { PandaImage } from './PandaImage';
 import {
@@ -234,10 +238,12 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
   const [splitCutPoints, setSplitCutPoints] = useState<number[]>([]);
 
   // Compress & Web Optimize state
-  const [compressMode, setCompressMode] = useState<'raster' | 'lossless'>('raster');
+  const [compressMode, setCompressMode] = useState<'raster' | 'lossless' | 'target'>('raster');
   const [compressDpi, setCompressDpi] = useState(toolId === 'optimize-web' ? 120 : 140);
   const [compressQuality, setCompressQuality] = useState(toolId === 'optimize-web' ? 0.64 : 0.68);
   const [webGrayscale, setWebGrayscale] = useState(false);
+  const [targetSizeMb, setTargetSizeMb] = useState<number>(1);
+  const [targetAllowGray, setTargetAllowGray] = useState<boolean>(true);
 
   // Images -> PDF state
   const [imgPageSize, setImgPageSize] = useState<PageSizeOption>(preferences.defaultPageSize);
@@ -330,7 +336,11 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     toolId === 'remove-blank-pages' ||
     toolId === 'flatten-pdf';
   const isFileDelegatedStudio =
-    toolId === 'edit-pdf' || toolId === 'redact' || toolId === 'compare' || isNewPdfStudioTool;
+    toolId === 'edit-pdf' ||
+    toolId === 'redact' ||
+    toolId === 'compare' ||
+    toolId === 'table-to-excel' ||
+    isNewPdfStudioTool;
 
   const isDelegatedStudio = isFileDelegatedStudio || isBuilderTool;
 
@@ -923,6 +933,33 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
     }
 
     if ((toolId === 'compress' || toolId === 'optimize-web') && singlePdf) {
+      if (compressMode === 'target') {
+        const clampedMb = Math.max(0.2, Math.min(50, Number(targetSizeMb) || 1));
+        const res = await compressPdfToTargetSize(
+          singlePdf.blob,
+          {
+            targetBytes: Math.round(clampedMb * 1024 * 1024),
+            allowGrayscaleFallback: targetAllowGray,
+            preferGrayscale: toolId === 'optimize-web' && webGrayscale,
+          },
+          (p) => setProgress(p)
+        );
+        const savedPct = Math.max(
+          0,
+          Math.round((1 - res.outputBytes / Math.max(1, res.originalBytes)) * 100)
+        );
+        const extraNote = `${formatBytes(res.originalBytes)} → ${formatBytes(res.outputBytes)} (Giảm ${savedPct}% · ${
+          res.usedMode === 'target-raster'
+            ? `${res.achievedDpi} DPI · Q${Math.round(res.achievedQuality * 100)}%${res.usedGrayscale ? ' · Thang xám' : ''}`
+            : 'Giữ nguyên chữ'
+        }${res.metTarget ? ` · Đạt chuẩn < ${clampedMb} MB` : ' · Mức nhẹ nhất'})`;
+        return {
+          blob: res.blob,
+          filename: `${singlePdf.name.replace(/\.pdf$/i, '')}-duoi-${String(clampedMb).replace('.', '_')}mb.pdf`,
+          extraNote,
+        };
+      }
+
       const res = await compressPdfSmart(
         singlePdf.blob,
         {
@@ -1966,6 +2003,20 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
               onNotify={onNotify}
             />
           )}
+
+          {toolId === 'table-to-excel' && (
+            <TableToExcelStudio
+              initialDoc={initialDoc}
+              pickedDocEvent={pickedDocEvent}
+              onOpenLibPicker={() => {
+                setLibPickSlot('a');
+                setShowLibPicker(true);
+              }}
+              onHasFileChange={setStudioHasFile}
+              resetSeq={studioResetSeq}
+              onNotify={onNotify}
+            />
+          )}
         </div>
       )}
 
@@ -2808,8 +2859,22 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   </button>
                 </div>
 
-                {/* Compression Mode Switch: Preserve Text vs Strong Raster */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {/* Compression Mode Switch: Target Size (e-Gov/Email) vs Strong Raster vs Preserve Text */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setCompressMode('target')}
+                    className={`text-left p-3.5 rounded-2xl border transition-all ${
+                      compressMode === 'target'
+                        ? 'border-[#2F855A] bg-[#F4FAF6]'
+                        : 'border-[#E2EAE0] hover:bg-[#FAFBF9]'
+                    }`}
+                  >
+                    <div className="text-sm font-extrabold text-[#1C2420]">Theo dung lượng (&lt; 1MB / 2MB / 5MB)</div>
+                    <div className="text-xs text-[#56655C] mt-0.5">
+                      Chuẩn Dịch vụ công, Thuế, BHXH, Email — tự tính DPI &amp; giữ chữ nét.
+                    </div>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setCompressMode('raster')}
@@ -2819,9 +2884,9 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         : 'border-[#E2EAE0] hover:bg-[#FAFBF9]'
                     }`}
                   >
-                    <div className="text-sm font-bold text-[#1C2420]">Nén tối đa (File scan / nhiều ảnh)</div>
+                    <div className="text-sm font-bold text-[#1C2420]">Nén theo mức DPI</div>
                     <div className="text-xs text-[#56655C] mt-0.5">
-                      Giảm dung lượng mạnh nhất. Tự động giữ bản nhỏ hơn nếu tệp gốc đã gọn.
+                      Tự chọn DPI và chất lượng nén thủ công cho tệp scan / nhiều ảnh.
                     </div>
                   </button>
                   <button
@@ -2836,12 +2901,68 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         : 'border-[#E2EAE0] hover:bg-[#FAFBF9]'
                     }`}
                   >
-                    <div className="text-sm font-bold text-[#1C2420]">Giữ nguyên chữ (Không mất chữ copy)</div>
+                    <div className="text-sm font-bold text-[#1C2420]">Giữ nguyên chữ</div>
                     <div className="text-xs text-[#56655C] mt-0.5">
                       Tối ưu cấu trúc PDF, giữ 100% văn bản bôi đen &amp; tìm kiếm sắc nét.
                     </div>
                   </button>
                 </div>
+
+                {compressMode === 'target' && (
+                  <div className="rounded-2xl border border-[#CFE7D8] bg-[#F4FAF6] p-4 space-y-3.5">
+                    <div className="text-xs font-extrabold text-[#246A47] uppercase tracking-wide">
+                      Chọn hạn mức dung lượng tối đa (Dịch vụ công / Thuế / BHXH / Email)
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {[
+                        { mb: 0.5, label: '< 500 KB', hint: 'Cổng hồ sơ cực nhẹ' },
+                        { mb: 1, label: '< 1 MB', hint: 'Thuế / Dịch vụ công' },
+                        { mb: 2, label: '< 2 MB', hint: 'BHXH / Hải quan' },
+                        { mb: 5, label: '< 5 MB', hint: 'Email / Zalo nét cao' },
+                      ].map((p) => (
+                        <button
+                          key={p.mb}
+                          type="button"
+                          onClick={() => setTargetSizeMb(p.mb)}
+                          className={`p-2.5 rounded-xl border text-left transition-all ${
+                            targetSizeMb === p.mb
+                              ? 'border-[#2F855A] bg-white shadow-xs'
+                              : 'border-[#DCE5D9] bg-white/60 hover:bg-white'
+                          }`}
+                        >
+                          <div className="text-sm font-extrabold text-[#1C2420] font-mono">{p.label}</div>
+                          <div className="text-[11px] text-[#56655C]">{p.hint}</div>
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#1C2420]">
+                        <span>Hoặc nhập MB tùy chỉnh:</span>
+                        <input
+                          type="number"
+                          min={0.2}
+                          max={50}
+                          step={0.1}
+                          value={targetSizeMb}
+                          onChange={(e) => setTargetSizeMb(Math.max(0.2, Number(e.target.value) || 1))}
+                          className="w-24 min-h-[36px] px-2.5 rounded-xl bg-white border border-[#DCE5D9] font-mono font-bold text-[#1C2420]"
+                        />
+                        <span className="font-mono text-[#56655C]">MB</span>
+                      </label>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#1C2420] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={targetAllowGray}
+                          onChange={(e) => setTargetAllowGray(e.target.checked)}
+                          className="w-4 h-4 accent-[#2F855A]"
+                        />
+                        <span>Tự chuyển thang xám nếu tệp quá nhiều trang</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
 
                 {compressMode === 'raster' && (
                   <>
@@ -2895,7 +3016,7 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                       checked={webGrayscale}
                       onChange={(e) => {
                         setWebGrayscale(e.target.checked);
-                        if (e.target.checked) setCompressMode('raster');
+                        if (e.target.checked && compressMode === 'lossless') setCompressMode('raster');
                       }}
                       className="w-4 h-4 accent-[#2F855A]"
                     />
@@ -2914,6 +3035,8 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                   badge:
                     compressMode === 'lossless'
                       ? 'GIỮ NGUYÊN CHỮ'
+                      : compressMode === 'target'
+                      ? `MỤC TIÊU < ${targetSizeMb} MB`
                       : `${compressDpi} DPI · ${Math.round(compressQuality * 100)}%`,
                 })}
               </div>
@@ -3785,18 +3908,18 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
 
               <div className="lg:col-span-4 bg-white border border-[#E2EAE0] rounded-3xl p-5 space-y-4">
                 <div className="space-y-2.5">
-                  <span className="block text-sm font-bold text-[#1C2420]">Mẫu chữ ký của bạn</span>
-                  <div className="grid grid-cols-2 gap-2">
+                  <span className="block text-sm font-bold text-[#1C2420]">Kho chữ ký &amp; Con dấu của bạn</span>
+                  <div className="grid grid-cols-3 gap-1.5">
                     <button
                       type="button"
                       onClick={() => {
                         setSigPadTab('draw');
                         setShowSigPad(true);
                       }}
-                      className="min-h-[42px] px-3 rounded-xl bg-[#EEF3EC] hover:bg-[#E2EAE0] text-[#1C2420] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                      className="min-h-[40px] px-2 rounded-xl bg-[#EEF3EC] hover:bg-[#E2EAE0] text-[#1C2420] text-[11px] font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap"
                     >
                       <PenTool className="w-3.5 h-3.5" />
-                      <span>Vẽ tay mới</span>
+                      <span>Vẽ tay</span>
                     </button>
                     <button
                       type="button"
@@ -3804,11 +3927,59 @@ export const ToolWorkspace: React.FC<ToolWorkspaceProps> = ({
                         setSigPadTab('image');
                         setShowSigPad(true);
                       }}
-                      className="min-h-[42px] px-3 rounded-xl bg-[#E6F4EC] hover:bg-[#D5ECDF] text-[#246A47] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                      className="min-h-[40px] px-2 rounded-xl bg-[#E6F4EC] hover:bg-[#D5ECDF] text-[#246A47] text-[11px] font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap"
                     >
                       <ImagePlus className="w-3.5 h-3.5" />
-                      <span>Nạp ảnh ký</span>
+                      <span>Chụp/Ảnh</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSigPadTab('stamp');
+                        setShowSigPad(true);
+                      }}
+                      className="min-h-[40px] px-2 rounded-xl bg-[#FBEAE6] hover:bg-[#F5DBD4] text-[#8C3B2B] text-[11px] font-bold inline-flex items-center justify-center gap-1 whitespace-nowrap"
+                    >
+                      <Stamp className="w-3.5 h-3.5" />
+                      <span>Con dấu</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* 1-Tap Quick Vietnamese Office Stamps */}
+                <div className="rounded-2xl bg-[#FAFBF9] border border-[#E2EAE0] p-3 space-y-2">
+                  <div className="text-[11px] font-extrabold text-[#56655C] uppercase tracking-wide">
+                    Đóng dấu văn phòng 1 chạm (kèm ngày hôm nay)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {OFFICE_STAMP_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => {
+                          const dataUrl = renderOfficeStampPng({
+                            presetId: preset.id,
+                            text: preset.defaultText,
+                            subText: preset.defaultSubText,
+                            includeDate: true,
+                            shape: preset.defaultShape,
+                            color: preset.defaultColor,
+                          });
+                          if (!dataUrl) return;
+                          handleInsertSignatureToPage({
+                            id: `quick_stamp_${preset.id}_${Date.now()}`,
+                            name: `Dấu ${preset.label}`,
+                            dataUrl,
+                            createdAt: Date.now(),
+                          });
+                          onNotify(`Đã đóng dấu "${preset.label}" lên trang ${signPageNum} — kéo để đặt vị trí!`);
+                        }}
+                        style={{ color: preset.defaultColor, borderColor: `${preset.defaultColor}45` }}
+                        className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#F4FAF6] border text-[11px] font-extrabold transition-all active:scale-95"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 

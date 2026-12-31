@@ -6,16 +6,25 @@ import {
   Edit3,
   FilePlus2,
   FileText,
+  Folder,
   Loader2,
   MoreHorizontal,
   QrCode,
+  ScanText,
   Search,
   Share2,
+  Sparkles,
   Trash2,
   Wrench,
   X,
 } from 'lucide-react';
-import { getPdfPageCount, renderPdfPage } from '../lib/pdfEngine';
+import { createWorker } from 'tesseract.js';
+import { extractPdfEmbeddedText, getPdfPageCount, renderPdfPage } from '../lib/pdfEngine';
+import {
+  analyzeOcrTextForDocument,
+  findOcrMatchSnippet,
+  matchesVietnameseTokens,
+} from '../lib/smartNaming';
 import {
   downloadBlob,
   formatBytes,
@@ -31,6 +40,10 @@ interface LibraryViewProps {
   onImportDocument: (doc: SavedDocument) => Promise<void>;
   onDeleteDocument: (id: string) => Promise<void>;
   onRenameDocument: (id: string, newName: string) => Promise<void>;
+  onUpdateDocumentMeta?: (
+    id: string,
+    patch: Partial<Pick<SavedDocument, 'name' | 'category' | 'ocrText'>>
+  ) => Promise<void>;
   onOpenToolWithDoc: (tool: ToolId, doc: SavedDocument) => void;
   onOpenInReader?: (doc: SavedDocument) => void;
   onOpenP2P?: () => void;
@@ -38,21 +51,26 @@ interface LibraryViewProps {
   onNotify: (msg: string) => void;
 }
 
-const CATEGORIES: ('Tất cả' | DocCategory)[] = [
-  'Tất cả',
+const DOC_CATEGORIES: DocCategory[] = [
   'Tài liệu',
-  'CCCD / Thẻ',
   'Hóa đơn',
+  'Hợp đồng',
+  'Kho vận',
+  'CCCD / Thẻ',
+  'Ghi chú',
   'Đã xử lý',
 ];
 
+const CATEGORIES: ('Tất cả' | DocCategory)[] = ['Tất cả', ...DOC_CATEGORIES];
+
 const QUICK_DOC_TOOLS: { id: Exclude<ToolId, 'scan' | 'reader'>; label: string }[] = [
+  { id: 'table-to-excel', label: 'Bảng sang Excel' },
   { id: 'edit-pdf', label: 'Chỉnh sửa PDF' },
-  { id: 'sign', label: 'Ký PDF' },
-  { id: 'redact', label: 'Bôi đen PDF' },
+  { id: 'sign', label: 'Ký & Đóng dấu' },
+  { id: 'redact', label: 'Che thông tin mật' },
   { id: 'protect', label: 'Khóa mật khẩu' },
-  { id: 'compress', label: 'Nén PDF' },
-  { id: 'watermark', label: 'Đóng dấu' },
+  { id: 'compress', label: 'Nén < 1/2/5 MB' },
+  { id: 'watermark', label: 'Đóng dấu chìm' },
   { id: 'rotate', label: 'Xoay PDF' },
   { id: 'delete-pages', label: 'Xóa trang' },
   { id: 'compare', label: 'So sánh PDF' },
@@ -65,6 +83,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onImportDocument,
   onDeleteDocument,
   onRenameDocument,
+  onUpdateDocumentMeta,
   onOpenToolWithDoc,
   onOpenInReader,
   onOpenP2P,
@@ -74,6 +93,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<'Tất cả' | DocCategory>('Tất cả');
   const [importing, setImporting] = useState(false);
+  const [indexingDocId, setIndexingDocId] = useState<string | null>(null);
 
   // Built-in PDF viewer state
   const [viewerDoc, setViewerDoc] = useState<SavedDocument | null>(null);
@@ -96,13 +116,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const filteredDocs = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     return documents.filter((d) => {
       const matchCat = category === 'Tất cả' || d.category === category;
-      const matchQuery = !q || d.name.toLowerCase().includes(q);
-      return matchCat && matchQuery;
+      if (!matchCat) return false;
+      if (!q) return true;
+      const combined = `${d.name} ${d.category} ${d.ocrText || ''}`;
+      return matchesVietnameseTokens(combined, q);
     });
   }, [documents, query, category]);
+
+  const indexedCount = useMemo(
+    () => documents.filter((d) => Boolean(d.ocrText && d.ocrText.trim().length > 0)).length,
+    [documents]
+  );
 
   const totalSize = useMemo(
     () => documents.reduce((acc, d) => acc + d.sizeBytes, 0),
@@ -136,6 +163,47 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
   };
 
+  const handleIndexDocOcr = async (doc: SavedDocument) => {
+    if (!onUpdateDocumentMeta || indexingDocId) return;
+    setIndexingDocId(doc.id);
+    setActionSheetDoc(null);
+    onNotify(`Đang lập chỉ mục tìm kiếm cho "${doc.name}"...`);
+    try {
+      let text = await extractPdfEmbeddedText(doc.blob, 12);
+      if (text.trim().length < 20) {
+        // Scanned PDF without text layer -> run fast OCR on first up to 3 pages
+        const maxOcrPages = Math.min(doc.pageCount, 3);
+        const worker = await createWorker('vie+eng');
+        const parts: string[] = [];
+        try {
+          for (let p = 1; p <= maxOcrPages; p++) {
+            const rendered = await renderPdfPage(doc.blob, p, 1.8);
+            const rec = await worker.recognize(rendered.dataUrl);
+            if (rec.data.text?.trim()) parts.push(rec.data.text.trim());
+          }
+        } finally {
+          await worker.terminate().catch(() => {});
+        }
+        text = parts.join('\n\n').trim();
+      }
+      if (!text) {
+        onNotify('Không nhận diện được chữ rõ trong tệp này.');
+        return;
+      }
+      const analysis = analyzeOcrTextForDocument(text);
+      const nextCat =
+        doc.category === 'Tài liệu' || doc.category === 'Đã xử lý'
+          ? analysis.suggestedCategory
+          : doc.category;
+      await onUpdateDocumentMeta(doc.id, { ocrText: text, category: nextCat });
+      onNotify(`Đã lập chỉ mục tìm kiếm xong (phân loại: "${nextCat}") — bạn có thể tìm từ khóa bên trong!`);
+    } catch {
+      onNotify('Lỗi khi lập chỉ mục OCR cho tài liệu.');
+    } finally {
+      setIndexingDocId(null);
+    }
+  };
+
   const handleImportPdfFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
@@ -146,20 +214,25 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       for (const file of files) {
         if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') continue;
         const pageCount = await getPdfPageCount(file);
-        const thumb = await renderPdfPage(file, 1, 0.5).catch(() => ({ dataUrl: '' }));
+        const [thumb, embeddedText] = await Promise.all([
+          renderPdfPage(file, 1, 0.5).catch(() => ({ dataUrl: '' })),
+          extractPdfEmbeddedText(file, 12).catch(() => ''),
+        ]);
+        const analysis = embeddedText ? analyzeOcrTextForDocument(embeddedText) : null;
         await onImportDocument({
           id: `imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           name: file.name,
-          category: 'Tài liệu',
+          category: analysis ? analysis.suggestedCategory : 'Tài liệu',
           pageCount,
           sizeBytes: file.size,
           createdAt: Date.now(),
           updatedAt: Date.now(),
           thumbnailDataUrl: thumb.dataUrl,
           blob: file,
+          ocrText: embeddedText || undefined,
         });
       }
-      onNotify(`Đã lưu ${files.length} tệp PDF vào Thư viện.`);
+      onNotify(`Đã lưu ${files.length} tệp PDF vào Thư viện (tự lập chỉ mục tìm kiếm nội dung).`);
     } catch {
       onNotify('Không thể nhập tệp PDF này.');
     } finally {
@@ -181,9 +254,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {/* Library Header Summary */}
       <div className="bg-white border border-[#E2EAE0] rounded-2xl p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <div>
-          <h2 className="text-lg font-extrabold text-[#1C2420]">Thư viện</h2>
+          <h2 className="text-lg font-extrabold text-[#1C2420]">Thư viện tài liệu offline</h2>
           <div className="text-xs text-[#56655C] font-mono tabular-nums">
             {documents.length} tệp · {formatBytes(totalSize)}
+            {indexedCount > 0 ? ` · ${indexedCount} tệp tìm được nội dung` : ''}
           </div>
         </div>
         <div className="flex items-center flex-wrap gap-2">
@@ -226,7 +300,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Tìm tên tài liệu..."
+              placeholder="Tìm tên tệp hoặc từ khóa trong văn bản (có/không dấu)..."
               className="w-full min-h-[44px] pl-10 pr-4 rounded-xl bg-white border border-[#DCE5D9] text-sm text-[#1C2420] focus:outline-none focus:border-[#2F855A]"
             />
           </div>
@@ -278,7 +352,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       ) : (
         <div className="bg-white border border-[#E2EAE0] rounded-3xl divide-y divide-[#EEF3EC] overflow-hidden">
-          {filteredDocs.map((doc) => (
+          {filteredDocs.map((doc) => {
+            const snippet = query.trim() ? findOcrMatchSnippet(doc.ocrText, query) : null;
+            const isIndexing = indexingDocId === doc.id;
+            return (
             <div
               key={doc.id}
               className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-[#FCFDFB] transition-colors"
@@ -345,16 +422,37 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     </button>
                   )}
 
-                  {/* Zero-pill clean unboxed metadata with middle dot separators */}
+                  {/* Clean metadata + OCR indexed badge */}
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#56655C] tabular-nums">
-                    <span>{doc.category}</span>
+                    <span className="font-semibold text-[#246A47]">{doc.category}</span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono">{doc.pageCount} trang</span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono">{formatBytes(doc.sizeBytes)}</span>
                     <span aria-hidden="true">·</span>
                     <span>{formatDateVi(doc.updatedAt)}</span>
+                    {doc.ocrText && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-0.5 text-[11px] font-bold text-[#2F855A]">
+                          <Sparkles className="w-3 h-3" />
+                          Tìm được chữ
+                        </span>
+                      </>
+                    )}
+                    {isIndexing && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#D97706]">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        Đang lập chỉ mục...
+                      </span>
+                    )}
                   </div>
+
+                  {snippet && (
+                    <div className="text-[11px] text-[#246A47] bg-[#F2FBF6] border border-[#CFE7D8] rounded-lg px-2.5 py-1 line-clamp-2">
+                      <strong>Khớp nội dung:</strong> {snippet}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -408,7 +506,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 </button>
               </div>
             </div>
-          ))}
+          );
+          })}
         </div>
       )}
 
@@ -592,6 +691,50 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <Edit3 className="w-4 h-4 text-[#56655C] shrink-0" />
                 <span>Đổi tên tài liệu</span>
               </button>
+
+              {onUpdateDocumentMeta && (
+                <>
+                  <div className="rounded-xl bg-[#F7F9F5] border border-[#E2EAE0] p-3 space-y-2">
+                    <div className="text-xs font-bold text-[#56655C] flex items-center gap-1.5">
+                      <Folder className="w-3.5 h-3.5 text-[#2F855A]" />
+                      <span>Phân loại thư mục</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {DOC_CATEGORIES.map((cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={async () => {
+                            await onUpdateDocumentMeta(actionSheetDoc.id, { category: cat });
+                            setActionSheetDoc((prev) => (prev ? { ...prev, category: cat } : null));
+                            onNotify(`Đã chuyển vào thư mục "${cat}".`);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            actionSheetDoc.category === cat
+                              ? 'border-[#2F855A] bg-[#2F855A] text-white'
+                              : 'border-[#DCE5D9] bg-white text-[#1C2420] hover:bg-[#E6F4EC]'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleIndexDocOcr(actionSheetDoc)}
+                    className="w-full min-h-[46px] px-3.5 rounded-xl bg-[#E6F4EC] border border-[#CFE7D8] text-sm font-bold text-[#246A47] hover:bg-[#D5ECDF] flex items-center gap-3"
+                  >
+                    <ScanText className="w-4 h-4 text-[#2F855A] shrink-0" />
+                    <span>
+                      {actionSheetDoc.ocrText
+                        ? 'Quét lại OCR tìm kiếm nội dung'
+                        : 'Quét OCR lập chỉ mục tìm kiếm'}
+                    </span>
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"

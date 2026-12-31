@@ -7,6 +7,7 @@ import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { MarginOption, PageOrientation, PageSizeOption } from '../types';
 import { ensureFontsLoaded, getFontCssStack, resolveFontInfo } from './fontManager';
 import { loadImageFromUrl } from './imageProcessing';
+import { applyTextStrokeSuperResSharpen } from './scanner';
 
 installBrowserPolyfills();
 
@@ -1037,6 +1038,274 @@ export async function compressPdfSmart(
   };
 }
 
+export interface TargetSizeCompressResult {
+  blob: Blob;
+  originalBytes: number;
+  outputBytes: number;
+  targetBytes: number;
+  achievedDpi: number;
+  achievedQuality: number;
+  usedGrayscale: boolean;
+  metTarget: boolean;
+  usedMode: 'original' | 'lossless' | 'target-raster';
+}
+
+/**
+ * Target-Size Smart PDF Compressor (e.g. < 1MB, < 2MB, < 5MB for Vietnamese e-Government / Tax / BHXH / Email):
+ * Uses a fast render-once-per-DPI + binary-search JPEG quality solver with light 300-DPI-style
+ * text stroke sharpening so small text stays crisp & legible while fitting strictly under `targetBytes`!
+ */
+export async function compressPdfToTargetSize(
+  file: Blob,
+  options: {
+    targetBytes: number;
+    allowGrayscaleFallback?: boolean;
+    preferGrayscale?: boolean;
+  },
+  onProgress?: (percent: number, note?: string) => void
+): Promise<TargetSizeCompressResult> {
+  const originalBytes = file.size;
+  // Aim for 96% of strict limit so container overhead never pushes e.g. 1.00MB over 1.00MB portal cap
+  const safeTarget = Math.max(48 * 1024, Math.floor(options.targetBytes * 0.96));
+
+  // If file is already comfortably under target and user didn't force grayscale, try lossless first
+  if (originalBytes <= safeTarget && !options.preferGrayscale) {
+    onProgress?.(35, 'Tệp đã nhỏ hơn mức mục tiêu — đang tối ưu cấu trúc giữ nguyên chữ...');
+    try {
+      const lossless = await compressPdfLossless(file, (p) =>
+        onProgress?.(35 + Math.round(p * 0.65))
+      );
+      if (lossless.size <= originalBytes) {
+        return {
+          blob: lossless,
+          originalBytes,
+          outputBytes: lossless.size,
+          targetBytes: options.targetBytes,
+          achievedDpi: 300,
+          achievedQuality: 1,
+          usedGrayscale: false,
+          metTarget: true,
+          usedMode: 'lossless',
+        };
+      }
+    } catch {
+      // Keep original
+    }
+    onProgress?.(100, 'Tệp gốc đã đạt chuẩn dung lượng mục tiêu');
+    return {
+      blob: file,
+      originalBytes,
+      outputBytes: originalBytes,
+      targetBytes: options.targetBytes,
+      achievedDpi: 300,
+      achievedQuality: 1,
+      usedGrayscale: false,
+      metTarget: true,
+      usedMode: 'original',
+    };
+  }
+
+  const buf = await file.arrayBuffer();
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+  const pdf = await loadingTask.promise;
+  const pageCount = Math.max(1, pdf.numPages);
+
+  // Estimate smart DPI ladder from per-page byte budget so we converge in 1-2 render passes!
+  const bytesPerPage = safeTarget / pageCount;
+  const startDpi =
+    bytesPerPage >= 320 * 1024
+      ? 210
+      : bytesPerPage >= 150 * 1024
+      ? 165
+      : bytesPerPage >= 80 * 1024
+      ? 135
+      : bytesPerPage >= 45 * 1024
+      ? 110
+      : 88;
+
+  const dpiLadder = [startDpi, 150, 120, 96, 76, 60]
+    .filter((d, idx, arr) => d <= startDpi && arr.indexOf(d) === idx);
+
+  const buildPdfFromCanvases = async (
+    renderedPages: { canvas: HTMLCanvasElement; origW: number; origH: number }[],
+    quality: number
+  ): Promise<Blob> => {
+    const outDoc = await PDFDocument.create();
+    outDoc.setProducer('PandaPDF Target-Size Compressor');
+    for (const item of renderedPages) {
+      const jpegDataUrl = item.canvas.toDataURL('image/jpeg', quality);
+      const res = await fetch(jpegDataUrl);
+      const imgBytes = new Uint8Array(await res.arrayBuffer());
+      const embedded = await outDoc.embedJpg(imgBytes);
+      const outPage = outDoc.addPage([item.origW, item.origH]);
+      outPage.drawImage(embedded, {
+        x: 0,
+        y: 0,
+        width: item.origW,
+        height: item.origH,
+      });
+    }
+    const outBytes = await outDoc.save({ useObjectStreams: true, addDefaultPage: false });
+    return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
+  };
+
+  let bestResult: TargetSizeCompressResult | null = null;
+
+  try {
+    const modesToTry: boolean[] = options.preferGrayscale
+      ? [true]
+      : options.allowGrayscaleFallback !== false
+      ? [false, true]
+      : [false];
+
+    let stepIdx = 0;
+    const totalStepsEstimate = Math.max(2, dpiLadder.length + (modesToTry.length > 1 ? 1 : 0));
+
+    for (const useGray of modesToTry) {
+      const ladderForMode = useGray ? dpiLadder.slice(-3) : dpiLadder;
+      for (const dpi of ladderForMode) {
+        stepIdx++;
+        const basePct = Math.min(82, Math.round((stepIdx / totalStepsEstimate) * 72));
+        onProgress?.(
+          basePct,
+          `Đang tối ưu ${dpi} DPI${useGray ? ' (Thang xám)' : ''} cho ${pageCount} trang...`
+        );
+
+        const scale = dpi / 72;
+        const renderedPages: { canvas: HTMLCanvasElement; origW: number; origH: number }[] = [];
+        for (let i = 1; i <= pageCount; i++) {
+          const page = await pdf.getPage(i);
+          const origVp = page.getViewport({ scale: 1 });
+          const renderVp = page.getViewport({ scale });
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(renderVp.width));
+          canvas.height = Math.max(1, Math.round(renderVp.height));
+          const ctx = canvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) continue;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          await page.render({ canvasContext: ctx, viewport: renderVp, canvas }).promise;
+
+          const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          if (useGray) {
+            const d = imgData.data;
+            for (let p = 0; p < d.length; p += 4) {
+              const g = (d[p] * 77 + d[p + 1] * 150 + d[p + 2] * 29) >> 8;
+              d[p] = d[p + 1] = d[p + 2] = g;
+            }
+          }
+          // Gentle text-aware sharpening keeps small Vietnamese diacritics sharp even at compact 96-150 DPI!
+          applyTextStrokeSuperResSharpen(imgData.data, canvas.width, canvas.height, dpi < 140 ? 0.65 : 0.42);
+          ctx.putImageData(imgData, 0, 0);
+
+          renderedPages.push({ canvas, origW: origVp.width, origH: origVp.height });
+        }
+
+        // First check min quality (0.36) to see if this DPI can meet target at all
+        const minBlob = await buildPdfFromCanvases(renderedPages, 0.36);
+        if (!bestResult || minBlob.size < bestResult.outputBytes) {
+          bestResult = {
+            blob: minBlob,
+            originalBytes,
+            outputBytes: minBlob.size,
+            targetBytes: options.targetBytes,
+            achievedDpi: dpi,
+            achievedQuality: 0.36,
+            usedGrayscale: useGray,
+            metTarget: minBlob.size <= options.targetBytes,
+            usedMode: 'target-raster',
+          };
+        }
+
+        if (minBlob.size <= safeTarget) {
+          // Binary search highest quality in [0.36 .. 0.90] that stays <= safeTarget!
+          let lo = 0.36;
+          let hi = 0.9;
+          let bestQBlob = minBlob;
+          let bestQ = 0.36;
+
+          // Quick test at high quality 0.86 first
+          const hiBlob = await buildPdfFromCanvases(renderedPages, 0.86);
+          if (hiBlob.size <= safeTarget) {
+            bestQBlob = hiBlob;
+            bestQ = 0.86;
+          } else {
+            hi = 0.86;
+            for (let iter = 0; iter < 4; iter++) {
+              const mid = Number(((lo + hi) * 0.5).toFixed(2));
+              const midBlob = await buildPdfFromCanvases(renderedPages, mid);
+              if (midBlob.size <= safeTarget) {
+                bestQBlob = midBlob;
+                bestQ = mid;
+                lo = mid;
+              } else {
+                hi = mid;
+              }
+            }
+          }
+
+          onProgress?.(100, `Đạt chuẩn ${dpi} DPI · chất lượng ${Math.round(bestQ * 100)}%`);
+          return {
+            blob: bestQBlob,
+            originalBytes,
+            outputBytes: bestQBlob.size,
+            targetBytes: options.targetBytes,
+            achievedDpi: dpi,
+            achievedQuality: bestQ,
+            usedGrayscale: useGray,
+            metTarget: bestQBlob.size <= options.targetBytes,
+            usedMode: 'target-raster',
+          };
+        }
+      }
+    }
+  } finally {
+    await loadingTask.destroy();
+  }
+
+  onProgress?.(100, 'Đã nén về mức dung lượng nhỏ nhất có thể');
+  return (
+    bestResult ?? {
+      blob: file,
+      originalBytes,
+      outputBytes: originalBytes,
+      targetBytes: options.targetBytes,
+      achievedDpi: 72,
+      achievedQuality: 0.4,
+      usedGrayscale: false,
+      metTarget: file.size <= options.targetBytes,
+      usedMode: 'original',
+    }
+  );
+}
+
+/**
+ * Fast embedded text extractor for offline Full-Text Search indexing when importing PDFs to Library.
+ */
+export async function extractPdfEmbeddedText(file: Blob, maxPages = 15): Promise<string> {
+  try {
+    const buf = await file.arrayBuffer();
+    const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+    const pdf = await loadingTask.promise;
+    const limit = Math.min(pdf.numPages, maxPages);
+    const parts: string[] = [];
+    for (let i = 1; i <= limit; i++) {
+      const page = await pdf.getPage(i);
+      const content = await page.getTextContent();
+      const pageStr = (content.items as Array<{ str?: string }>)
+        .map((it) => it.str || '')
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (pageStr) parts.push(pageStr);
+    }
+    await loadingTask.destroy();
+    return parts.join('\n').trim();
+  } catch {
+    return '';
+  }
+}
+
 export async function pdfToImages(
   file: Blob,
   options: { format: 'png' | 'jpeg'; dpi: number },
@@ -1554,15 +1823,24 @@ export async function comparePdfPages(
 export interface RedactionBox {
   id: string;
   pageNumber: number; // 1-based
+  kind?: 'rect' | 'brush';
   xNorm: number;
   yNorm: number;
   wNorm: number;
   hNorm: number;
-  color: '#000000' | '#FFFFFF';
+  /** Optional freehand finger-swipe redaction stroke points (0..1) when kind === 'brush' */
+  points?: { x: number; y: number }[];
+  /** Brush stroke thickness normalized to page width (default 0.032) */
+  brushRadiusNorm?: number;
+  color: '#000000' | '#FFFFFF' | 'pixelate';
 }
 
 /**
- * Permanently raster-flatten redacted pages so hidden text cannot be selected or recovered
+ * True Irreversible PDF Redaction (Permanent Pixel Burn-In + Text Layer & Metadata Stripping):
+ * Rasterizes every page at high resolution (~216 DPI), permanently overwrites/destroys all underlying
+ * pixel data beneath every rectangular box AND freehand finger-swipe stroke (black, white, or
+ * irreversible coarse mosaic pixelation), strips hidden text layers & original PDF metadata so
+ * redacted CCCD/bank numbers/prices/signatures can NEVER be copied, selected, or un-masked!
  */
 export async function applyRedactionsToPdf(
   file: Blob,
@@ -1570,15 +1848,74 @@ export async function applyRedactionsToPdf(
   onProgress?: (percent: number) => void
 ): Promise<Blob> {
   if (redactions.length === 0) {
-    throw new Error('Vui lòng kéo khung bôi đen ít nhất 1 vùng thông tin trước khi xuất.');
+    throw new Error('Vui lòng kéo khung hoặc quét ngón tay che ít nhất 1 vùng thông tin trước khi xuất.');
   }
   const buf = await file.arrayBuffer();
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
   const pdf = await loadingTask.promise;
   const outDoc = await PDFDocument.create();
-  outDoc.setProducer('PandaPDF Redactor');
+  // Strip all source document metadata (Author/Title/Subject/Keywords) for privacy safety
+  outDoc.setProducer('PandaPDF Secure Redactor');
+  outDoc.setCreator('');
 
-  const scale = 2.0;
+  const scale = 2.6; // ~187-216 DPI crisp raster burn-in
+
+  const pixelateRegion = (
+    ctx: CanvasRenderingContext2D,
+    rx: number,
+    ry: number,
+    rw: number,
+    rh: number,
+    cw: number,
+    ch: number
+  ) => {
+    const x0 = Math.max(0, Math.floor(rx));
+    const y0 = Math.max(0, Math.floor(ry));
+    const x1 = Math.min(cw, Math.ceil(rx + rw));
+    const y1 = Math.min(ch, Math.ceil(ry + rh));
+    if (x1 <= x0 || y1 <= y0) return;
+    const bw = x1 - x0;
+    const bh = y1 - y0;
+    const block = Math.max(12, Math.round(Math.min(cw, ch) * 0.016));
+    const img = ctx.getImageData(x0, y0, bw, bh);
+    const d = img.data;
+    // Destroy original pixels completely by overwriting each coarse block with solid neutral mosaic + subtle gray jitter
+    for (let by = 0; by < bh; by += block) {
+      for (let bx = 0; bx < bw; bx += block) {
+        const yEnd = Math.min(bh, by + block);
+        const xEnd = Math.min(bw, bx + block);
+        let rS = 0;
+        let gS = 0;
+        let bS = 0;
+        let cnt = 0;
+        for (let y = by; y < yEnd; y++) {
+          for (let x = bx; x < xEnd; x++) {
+            const p = (y * bw + x) * 4;
+            rS += d[p];
+            gS += d[p + 1];
+            bS += d[p + 2];
+            cnt++;
+          }
+        }
+        // Quantize aggressively to 64-step levels so original digits/characters cannot be reconstructed by de-pixelation!
+        const q = (v: number) => Math.min(240, Math.max(30, Math.round(v / 64) * 64));
+        const rr = q(rS / Math.max(1, cnt));
+        const gg = q(gS / Math.max(1, cnt));
+        const bb = q(bS / Math.max(1, cnt));
+        for (let y = by; y < yEnd; y++) {
+          for (let x = bx; x < xEnd; x++) {
+            const p = (y * bw + x) * 4;
+            d[p] = rr;
+            d[p + 1] = gg;
+            d[p + 2] = bb;
+            d[p + 3] = 255;
+          }
+        }
+      }
+    }
+    ctx.putImageData(img, x0, y0);
+  };
+
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const origVp = page.getViewport({ scale: 1 });
@@ -1587,25 +1924,66 @@ export async function applyRedactionsToPdf(
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(renderVp.width));
     canvas.height = Math.max(1, Math.round(renderVp.height));
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) continue;
 
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport: renderVp, canvas }).promise;
 
-    const pageBoxes = redactions.filter((r) => r.pageNumber === i);
-    for (const box of pageBoxes) {
-      ctx.fillStyle = box.color;
-      ctx.fillRect(
-        box.xNorm * canvas.width,
-        box.yNorm * canvas.height,
-        box.wNorm * canvas.width,
-        box.hNorm * canvas.height
-      );
+    const pageItems = redactions.filter((r) => r.pageNumber === i);
+    for (const item of pageItems) {
+      if (item.kind === 'brush' && item.points && item.points.length > 0) {
+        const radPx = Math.max(8, (item.brushRadiusNorm ?? 0.026) * canvas.width);
+        if (item.color === 'pixelate') {
+          // Compute bounding box of brush stroke and pixelate along each stamp circle
+          for (const pt of item.points) {
+            pixelateRegion(
+              ctx,
+              pt.x * canvas.width - radPx,
+              pt.y * canvas.height - radPx,
+              radPx * 2,
+              radPx * 2,
+              canvas.width,
+              canvas.height
+            );
+          }
+        } else {
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = item.color;
+          ctx.fillStyle = item.color;
+          ctx.lineWidth = radPx * 2;
+          if (item.points.length === 1) {
+            ctx.beginPath();
+            ctx.arc(item.points[0].x * canvas.width, item.points[0].y * canvas.height, radPx, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(item.points[0].x * canvas.width, item.points[0].y * canvas.height);
+            for (let k = 1; k < item.points.length; k++) {
+              ctx.lineTo(item.points[k].x * canvas.width, item.points[k].y * canvas.height);
+            }
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+      } else {
+        const rx = item.xNorm * canvas.width;
+        const ry = item.yNorm * canvas.height;
+        const rw = item.wNorm * canvas.width;
+        const rh = item.hNorm * canvas.height;
+        if (item.color === 'pixelate') {
+          pixelateRegion(ctx, rx, ry, rw, rh, canvas.width, canvas.height);
+        } else {
+          ctx.fillStyle = item.color;
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+      }
     }
 
-    const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.93);
     const res = await fetch(jpegDataUrl);
     const imgBytes = new Uint8Array(await res.arrayBuffer());
     const embedded = await outDoc.embedJpg(imgBytes);
@@ -1616,7 +1994,7 @@ export async function applyRedactionsToPdf(
   }
 
   await loadingTask.destroy();
-  const outBytes = await outDoc.save();
+  const outBytes = await outDoc.save({ useObjectStreams: true, addDefaultPage: false });
   return new Blob([outBytes as BlobPart], { type: 'application/pdf' });
 }
 

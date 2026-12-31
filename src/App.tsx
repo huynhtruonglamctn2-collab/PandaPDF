@@ -30,6 +30,7 @@ import {
   saveFavorites,
   savePreferences,
   saveSignatures,
+  updateDocumentMeta,
 } from './lib/storage';
 import { AppBackNavController, installAppBackNavigation } from './lib/appBackNav';
 import { hydrateCustomFonts, preloadEssentialDocumentFonts } from './lib/fontManager';
@@ -244,6 +245,14 @@ export default function App() {
       notify('Đã đổi tên tài liệu.');
     },
     [refreshDocuments, notify]
+  );
+
+  const handleUpdateDocumentMeta = useCallback(
+    async (id: string, patch: Partial<Pick<SavedDocument, 'name' | 'category' | 'ocrText'>>) => {
+      await updateDocumentMeta(id, patch);
+      await refreshDocuments();
+    },
+    [refreshDocuments]
   );
 
   const handleClearLibrary = useCallback(async () => {
@@ -589,6 +598,7 @@ export default function App() {
             onImportDocument={handleSaveDocument}
             onDeleteDocument={handleDeleteDocument}
             onRenameDocument={handleRenameDocument}
+            onUpdateDocumentMeta={handleUpdateDocumentMeta}
             onOpenToolWithDoc={handleOpenToolWithDoc}
             onOpenInReader={handleOpenInReader}
             onOpenP2P={() => openP2PModal(null)}

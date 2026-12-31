@@ -4,10 +4,14 @@ import {
   PDF_DPI_OPTIONS,
   SearchableOcrPageLayer,
   SearchableOcrWord,
+  compressPdfToTargetSize,
   getTargetPixelsForPage,
   imagesToPdf,
 } from '../lib/pdfEngine';
+import { smartSuggestDocumentFromImage } from '../lib/smartNaming';
+import { formatBytes } from '../lib/storage';
 import {
+  DocCategory,
   MarginOption,
   PageOrientation,
   PageSizeOption,
@@ -39,7 +43,8 @@ interface PdfExportPreviewModalProps {
     compiledBlob: Blob,
     cleanFileName: string,
     finalPageCount?: number,
-    firstThumb?: string
+    firstThumb?: string,
+    extraMeta?: { category?: DocCategory; ocrText?: string }
   ) => Promise<void>;
   onSelectNextTool?: (
     nextToolId: ToolId,
@@ -77,10 +82,39 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
   const [buildError, setBuildError] = useState<string | null>(null);
   const [searchablePdf, setSearchablePdf] = useState(false);
   const [ocrStatusNote, setOcrStatusNote] = useState<string>('');
+  const [targetMaxMb, setTargetMaxMb] = useState<number>(0); // 0 = auto/unlimited, 1 / 2 / 5 MB for e-Gov/Email
+  const [targetNote, setTargetNote] = useState<string>('');
+  const [smartNamingBusy, setSmartNamingBusy] = useState(false);
+  const [smartNamingNote, setSmartNamingNote] = useState<string>('');
+  const [suggestedCategory, setSuggestedCategory] = useState<DocCategory | undefined>(undefined);
+  const [capturedOcrText, setCapturedOcrText] = useState<string>('');
   const ocrCacheRef = useRef<Map<string, SearchableOcrPageLayer>>(new Map());
   const buildSeqRef = useRef(0);
   const docTitleRef = useRef(docTitle);
   docTitleRef.current = docTitle;
+
+  const handleSmartAutoName = async () => {
+    if (!pages[0] || smartNamingBusy) return;
+    setSmartNamingBusy(true);
+    setSmartNamingNote('Đang đọc tiêu đề đầu trang 1...');
+    try {
+      const suggestion = await smartSuggestDocumentFromImage(pages[0].processedDataUrl, (msg) =>
+        setSmartNamingNote(msg)
+      );
+      onChangeDocTitle(suggestion.suggestedName);
+      setSuggestedCategory(suggestion.suggestedCategory);
+      if (suggestion.extractedText) {
+        setCapturedOcrText((prev) => prev || suggestion.extractedText);
+      }
+      setSmartNamingNote(
+        `Đã gợi ý: ${suggestion.suggestedName} · Thư mục "${suggestion.suggestedCategory}"`
+      );
+    } catch {
+      setSmartNamingNote('Không đọc được tiêu đề đầu trang — bạn có thể tự nhập tên.');
+    } finally {
+      setSmartNamingBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!open || pages.length === 0) return;
@@ -90,6 +124,7 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
     setBuildProgress(10);
     setBuildError(null);
     setOcrStatusNote('');
+    setTargetNote('');
 
     const timer = window.setTimeout(async () => {
       try {
@@ -141,7 +176,6 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
                     }
                   }
                 }
-                // Fallback if blocks weren't populated: place recognized lines smoothly down the page
                 if (rawWords.length === 0 && rec.data.text?.trim()) {
                   const lines = rec.data.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
                   const stepY = 0.86 / Math.max(1, lines.length);
@@ -171,6 +205,11 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
           }
           if (seq === buildSeqRef.current) {
             const totalWords = ocrLayers.reduce((s, l) => s + (l?.words.length || 0), 0);
+            const joinedOcr = ocrLayers
+              .map((l) => l?.fullText || '')
+              .filter(Boolean)
+              .join('\n\n');
+            if (joinedOcr) setCapturedOcrText(joinedOcr);
             setOcrStatusNote(
               totalWords > 0
                 ? `Đã nhúng lớp chữ tìm kiếm (${totalWords} từ — hỗ trợ Ctrl+F & bôi đen)`
@@ -179,7 +218,7 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
           }
         }
 
-        const blob = await imagesToPdf(
+        let blob = await imagesToPdf(
           pages.map((p) => p.processedDataUrl),
           {
             pageSize,
@@ -192,10 +231,37 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
           },
           (p) => {
             if (seq === buildSeqRef.current) {
-              setBuildProgress(searchablePdf ? 60 + Math.round(p * 0.4) : p);
+              const base = searchablePdf ? 60 : 10;
+              const span = targetMaxMb > 0 ? 45 : searchablePdf ? 40 : 90;
+              setBuildProgress(Math.min(92, base + Math.round((p / 100) * span)));
             }
           }
         );
+
+        if (seq !== buildSeqRef.current) return;
+
+        // Optional Target-Size e-Gov / Email compression (< 1MB / < 2MB / < 5MB)
+        if (targetMaxMb > 0) {
+          const targetBytes = Math.round(targetMaxMb * 1024 * 1024);
+          if (blob.size > targetBytes * 0.96) {
+            const comp = await compressPdfToTargetSize(
+              blob,
+              { targetBytes, allowGrayscaleFallback: true },
+              (cp) => {
+                if (seq === buildSeqRef.current) {
+                  setBuildProgress(65 + Math.round(cp * 0.35));
+                }
+              }
+            );
+            if (seq !== buildSeqRef.current) return;
+            blob = comp.blob;
+            setTargetNote(
+              `Đã ép vừa khít ${formatBytes(comp.outputBytes)} (< ${targetMaxMb} MB · ${comp.achievedDpi} DPI)`
+            );
+          } else {
+            setTargetNote(`Tệp hiện ${formatBytes(blob.size)} — đã đạt sẵn chuẩn < ${targetMaxMb} MB!`);
+          }
+        }
 
         if (seq !== buildSeqRef.current) return;
         setBuildProgress(100);
@@ -212,7 +278,7 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
     }, 140);
 
     return () => window.clearTimeout(timer);
-  }, [open, pages, pageSize, orientation, margin, quality, dpi, searchablePdf]);
+  }, [open, pages, pageSize, orientation, margin, quality, dpi, searchablePdf, targetMaxMb]);
 
   if (!open) return null;
 
@@ -254,10 +320,70 @@ export const PdfExportPreviewModal: React.FC<PdfExportPreviewModalProps> = ({
           : undefined
       }
       onConfirmExport={async ({ blob, cleanFileName, pageCount, firstThumb }) => {
-        await onConfirmExport(blob, cleanFileName, pageCount, firstThumb);
+        await onConfirmExport(blob, cleanFileName, pageCount, firstThumb, {
+          category: suggestedCategory,
+          ocrText: capturedOcrText || undefined,
+        });
       }}
       renderExtraOptions={() => (
         <div className="space-y-3.5">
+          {/* Smart OCR Auto-Naming & Auto-Folder Suggestion */}
+          <div className="rounded-2xl bg-[#2F855A]/15 border border-[#4ADE80]/30 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="block text-xs font-extrabold text-white">
+                  Tự động đặt tên &amp; phân loại (OCR)
+                </span>
+                <span className="block text-[10px] text-white/70">
+                  Đọc tiêu đề đầu trang (vd: Phiếu xuất kho, Hóa đơn, Hợp đồng) để đặt tên chuẩn
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={smartNamingBusy || pages.length === 0}
+                onClick={handleSmartAutoName}
+                className="shrink-0 min-h-[36px] px-3 rounded-xl bg-[#2F855A] hover:bg-[#246A47] text-white text-[11px] font-extrabold disabled:opacity-50"
+              >
+                {smartNamingBusy ? 'Đang đọc...' : '✨ Tự đặt tên'}
+              </button>
+            </div>
+            {smartNamingNote && (
+              <p className="text-[10px] font-semibold text-[#4ADE80] leading-snug">{smartNamingNote}</p>
+            )}
+          </div>
+
+          {/* Target-Size e-Gov / Email Limit */}
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <span className="text-xs font-semibold text-white/65">
+                Nén vừa dung lượng (Dịch vụ công / Email)
+              </span>
+              {targetNote && (
+                <span className="text-[10px] font-semibold text-[#4ADE80] truncate">{targetNote}</span>
+              )}
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[
+                { mb: 0, label: 'Tự do' },
+                { mb: 1, label: '< 1 MB' },
+                { mb: 2, label: '< 2 MB' },
+                { mb: 5, label: '< 5 MB' },
+              ].map((opt) => (
+                <button
+                  key={opt.mb}
+                  type="button"
+                  onClick={() => setTargetMaxMb(opt.mb)}
+                  className={`min-h-[38px] px-1 rounded-xl text-[11px] font-bold transition-colors ${
+                    targetMaxMb === opt.mb
+                      ? 'bg-[#2F855A] text-white'
+                      : 'bg-white/8 text-white/80 hover:bg-white/15'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <div>
             <span className="block text-xs font-semibold text-white/65 mb-1.5">Khổ giấy</span>
             <div className="grid grid-cols-4 gap-1.5">

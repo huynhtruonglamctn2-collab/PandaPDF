@@ -1,11 +1,30 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { Check, Eraser, ImagePlus, PenTool, Redo2, Sparkles, Undo2, Upload, X } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  Eraser,
+  ImagePlus,
+  PenTool,
+  Redo2,
+  Sparkles,
+  Stamp,
+  Undo2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { useUndoRedoHotkeys } from '../hooks/useHistoryState';
 import { useBackHandler } from '../lib/appBackNav';
 import { imageFileToNormalizedDataUrl, isImageFile, loadImageFromUrl } from '../lib/imageProcessing';
+import {
+  OFFICE_STAMP_PRESETS,
+  OfficeStampPresetId,
+  SignatureInkTint,
+  extractTransparentSignaturePro,
+  renderOfficeStampPng,
+} from '../lib/stampGenerator';
 import { SavedSignature } from '../types';
 
-export type SignatureModalTab = 'draw' | 'image';
+export type SignatureModalTab = 'draw' | 'image' | 'stamp';
 
 interface SignaturePadModalProps {
   open: boolean;
@@ -20,116 +39,19 @@ const INK_COLORS = [
   { id: '#B91C1C', label: 'Đỏ dấu' },
 ];
 
-/**
- * Process an uploaded signature / stamp image into a clean, tightly cropped transparent PNG:
- * - Optional white/paper background removal with adjustable threshold
- * - Optional ink enhancement for photographed signatures
- * - Automatic tight bounding-box crop of transparent margins
- */
-function processSignatureImageToPng(
-  img: HTMLImageElement,
-  options: {
-    removeWhiteBg: boolean;
-    threshold: number; // 150..245
-    boostInk: boolean;
-  }
-): string {
-  const maxDim = 960;
-  const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
-  const w = Math.max(1, Math.round(img.width * scale));
-  const h = Math.max(1, Math.round(img.height * scale));
+const STAMP_COLORS = [
+  { id: '#B91C1C', label: 'Đỏ dấu' },
+  { id: '#15803D', label: 'Xanh duyệt' },
+  { id: '#1D4ED8', label: 'Xanh dương' },
+  { id: '#1C2420', label: 'Đen' },
+];
 
-  const srcCanvas = document.createElement('canvas');
-  srcCanvas.width = w;
-  srcCanvas.height = h;
-  const ctx = srcCanvas.getContext('2d');
-  if (!ctx) return img.src;
-
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.clearRect(0, 0, w, h);
-  ctx.drawImage(img, 0, 0, w, h);
-
-  const imgData = ctx.getImageData(0, 0, w, h);
-  const d = imgData.data;
-
-  const thr = options.threshold;
-  const feather = 34;
-
-  let minX = w;
-  let minY = h;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = (y * w + x) * 4;
-      let a = d[i + 3];
-      if (a === 0) continue;
-
-      let r = d[i];
-      let g = d[i + 1];
-      let b = d[i + 2];
-
-      if (options.removeWhiteBg) {
-        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-        // Preserve vivid colored inks (blue pen / red stamp) even when fairly bright
-        const effectiveThr = chroma > 35 ? Math.min(248, thr + 26) : thr;
-        if (luma >= effectiveThr && chroma < 42) {
-          a = 0;
-        } else if (luma > effectiveThr - feather && chroma < 38) {
-          const keepRatio = (effectiveThr - luma) / feather;
-          a = Math.round(a * Math.max(0, Math.min(1, keepRatio)));
-        }
-      }
-
-      if (a > 12 && options.boostInk) {
-        // Gently deepen ink contrast while keeping hue natural
-        r = Math.max(0, Math.round(r * 0.84));
-        g = Math.max(0, Math.round(g * 0.84));
-        b = Math.max(0, Math.round(b * 0.84));
-        if (a < 255) {
-          a = Math.min(255, Math.round(a * 1.18));
-        }
-      }
-
-      d[i] = r;
-      d[i + 1] = g;
-      d[i + 2] = b;
-      d[i + 3] = a;
-
-      if (a > 14) {
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-      }
-    }
-  }
-
-  ctx.putImageData(imgData, 0, 0);
-
-  // Tightly crop transparent whitespace around the signature/stamp
-  if (maxX >= minX && maxY >= minY) {
-    const pad = 8;
-    const cx = Math.max(0, minX - pad);
-    const cy = Math.max(0, minY - pad);
-    const cw = Math.min(w - cx, maxX - minX + 1 + pad * 2);
-    const ch = Math.min(h - cy, maxY - minY + 1 + pad * 2);
-
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = cw;
-    outCanvas.height = ch;
-    const outCtx = outCanvas.getContext('2d');
-    if (outCtx) {
-      outCtx.drawImage(srcCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
-      return outCanvas.toDataURL('image/png');
-    }
-  }
-
-  return srcCanvas.toDataURL('image/png');
-}
+const INK_TINT_OPTIONS: { id: SignatureInkTint; label: string; dot: string }[] = [
+  { id: 'original', label: 'Màu gốc', dot: '#6B7280' },
+  { id: 'blue', label: 'Xanh bút bi', dot: '#1D4ED8' },
+  { id: 'black', label: 'Đen đậm', dot: '#111827' },
+  { id: 'red', label: 'Đỏ dấu', dot: '#B91C1C' },
+];
 
 function detectImageTransparency(img: HTMLImageElement): boolean {
   const sampleW = Math.min(160, Math.max(1, img.width));
@@ -162,13 +84,22 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
   const [sigName, setSigName] = useState('Chữ ký chính');
   const [hasStroke, setHasStroke] = useState(false);
 
-  // Image import state
+  // Image import state (with adaptive shadow-free paper removal + ink re-tinting)
   const [sourceImgEl, setSourceImgEl] = useState<HTMLImageElement | null>(null);
   const [processedImgUrl, setProcessedImgUrl] = useState<string | null>(null);
   const [removeWhiteBg, setRemoveWhiteBg] = useState(true);
-  const [bgThreshold, setBgThreshold] = useState(212);
-  const [boostInk, setBoostInk] = useState(false);
+  const [bgThreshold, setBgThreshold] = useState(214);
+  const [boostInk, setBoostInk] = useState(true);
+  const [inkTint, setInkTint] = useState<SignatureInkTint>('original');
   const [importError, setImportError] = useState<string | null>(null);
+
+  // Office Stamp Builder state
+  const [stampPreset, setStampPreset] = useState<OfficeStampPresetId>('approved');
+  const [stampText, setStampText] = useState('ĐÃ DUYỆT');
+  const [stampSubText, setStampSubText] = useState('APPROVED');
+  const [stampColor, setStampColor] = useState('#15803D');
+  const [stampShape, setStampShape] = useState<'rect' | 'round'>('rect');
+  const [stampIncludeDate, setStampIncludeDate] = useState(true);
 
   const isDrawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
@@ -177,6 +108,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
   const [drawUndoCount, setDrawUndoCount] = useState(0);
   const [drawRedoCount, setDrawRedoCount] = useState(0);
   const sigGalleryId = useId();
+  const sigCameraId = useId();
 
   const checkCanvasHasInk = (ctx: CanvasRenderingContext2D, w: number, h: number) => {
     const data = ctx.getImageData(0, 0, w, h).data;
@@ -192,15 +124,22 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
     setSourceImgEl(null);
     setProcessedImgUrl(null);
     setRemoveWhiteBg(true);
-    setBgThreshold(212);
-    setBoostInk(false);
+    setBgThreshold(214);
+    setBoostInk(true);
+    setInkTint('original');
     setImportError(null);
     setHasStroke(false);
     drawUndoStackRef.current = [];
     drawRedoStackRef.current = [];
     setDrawUndoCount(0);
     setDrawRedoCount(0);
-    setSigName(initialTab === 'image' ? 'Ảnh chữ ký' : 'Chữ ký chính');
+    setSigName(
+      initialTab === 'image'
+        ? 'Ảnh chữ ký tách nền'
+        : initialTab === 'stamp'
+        ? 'Dấu ĐÃ DUYỆT'
+        : 'Chữ ký chính'
+    );
   }, [open, initialTab]);
 
   useEffect(() => {
@@ -217,13 +156,26 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
       setProcessedImgUrl(null);
       return;
     }
-    const url = processSignatureImageToPng(sourceImgEl, {
+    const url = extractTransparentSignaturePro(sourceImgEl, {
       removeWhiteBg,
       threshold: bgThreshold,
       boostInk,
+      tint: inkTint,
     });
     setProcessedImgUrl(url);
-  }, [sourceImgEl, removeWhiteBg, bgThreshold, boostInk]);
+  }, [sourceImgEl, removeWhiteBg, bgThreshold, boostInk, inkTint]);
+
+  const stampPreviewUrl = useMemo(() => {
+    if (!open || activeTab !== 'stamp') return '';
+    return renderOfficeStampPng({
+      presetId: stampPreset,
+      text: stampText,
+      subText: stampSubText,
+      includeDate: stampIncludeDate,
+      shape: stampShape,
+      color: stampColor,
+    });
+  }, [open, activeTab, stampPreset, stampText, stampSubText, stampIncludeDate, stampShape, stampColor]);
 
   const handleDrawUndo = useCallback(() => {
     const canvas = canvasRef.current;
@@ -351,7 +303,12 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
     }
   };
 
-  const canSave = activeTab === 'draw' ? hasStroke : Boolean(processedImgUrl);
+  const canSave =
+    activeTab === 'draw'
+      ? hasStroke
+      : activeTab === 'stamp'
+      ? Boolean(stampPreviewUrl && stampText.trim())
+      : Boolean(processedImgUrl);
 
   const handleConfirm = () => {
     if (activeTab === 'draw') {
@@ -361,6 +318,18 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
         id: `sig_${Date.now()}`,
         name: sigName.trim() || 'Chữ ký mới',
         dataUrl,
+        createdAt: Date.now(),
+      });
+      onClose();
+      return;
+    }
+
+    if (activeTab === 'stamp') {
+      if (!stampPreviewUrl) return;
+      onSave({
+        id: `stamp_${Date.now()}`,
+        name: sigName.trim() || `Dấu ${stampText.trim()}`,
+        dataUrl: stampPreviewUrl,
         createdAt: Date.now(),
       });
       onClose();
@@ -388,7 +357,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
       >
         <div className="w-10 h-1.5 bg-[#DCE5D9] rounded-full mx-auto sm:hidden" />
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-lg font-extrabold text-[#1C2420]">Thêm chữ ký điện tử</h3>
+          <h3 className="text-lg font-extrabold text-[#1C2420]">Kho chữ ký &amp; Con dấu nhanh</h3>
           <button
             type="button"
             onClick={onClose}
@@ -399,41 +368,58 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
           </button>
         </div>
 
-        {/* Mode Switcher: Draw vs Upload Image */}
-        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-[#EEF3EC]">
+        {/* Mode Switcher: Draw vs Photo Signature vs Office Stamp */}
+        <div className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#EEF3EC]">
           <button
             type="button"
             onClick={() => setActiveTab('draw')}
-            className={`min-h-[40px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all ${
+            className={`min-h-[40px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 transition-all ${
               activeTab === 'draw'
                 ? 'bg-white text-[#1C2420] shadow-xs'
                 : 'text-[#56655C] hover:text-[#1C2420]'
             }`}
           >
-            <PenTool className="w-4 h-4" />
-            <span>Vẽ chữ ký tay</span>
+            <PenTool className="w-3.5 h-3.5" />
+            <span>Vẽ tay</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('image')}
-            className={`min-h-[40px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all ${
+            className={`min-h-[40px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 transition-all ${
               activeTab === 'image'
                 ? 'bg-white text-[#1C2420] shadow-xs'
                 : 'text-[#56655C] hover:text-[#1C2420]'
             }`}
           >
-            <ImagePlus className="w-4 h-4 text-[#2F855A]" />
-            <span>Nạp ảnh chữ ký</span>
+            <Camera className="w-3.5 h-3.5 text-[#2F855A]" />
+            <span>Chụp / Ảnh</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('stamp');
+              if (!sigName || sigName === 'Chữ ký chính' || sigName === 'Ảnh chữ ký tách nền') {
+                setSigName(`Dấu ${stampText}`);
+              }
+            }}
+            className={`min-h-[40px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1 transition-all ${
+              activeTab === 'stamp'
+                ? 'bg-white text-[#1C2420] shadow-xs'
+                : 'text-[#56655C] hover:text-[#1C2420]'
+            }`}
+          >
+            <Stamp className="w-3.5 h-3.5 text-[#B91C1C]" />
+            <span>Con dấu</span>
           </button>
         </div>
 
         <label className="block space-y-1">
-          <span className="text-xs font-semibold text-[#56655C]">Tên gợi nhớ</span>
+          <span className="text-xs font-semibold text-[#56655C]">Tên lưu trong kho</span>
           <input
             type="text"
             value={sigName}
             onChange={(e) => setSigName(e.target.value)}
-            placeholder="Ví dụ: Chữ ký chính, Con dấu công ty..."
+            placeholder="Ví dụ: Chữ ký chính, Dấu ĐÃ DUYỆT..."
             className="w-full min-h-[42px] rounded-xl border border-[#DCE5D9] px-3 text-sm text-[#1C2420] focus:outline-none focus:border-[#2F855A]"
           />
         </label>
@@ -442,6 +428,14 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
           id={sigGalleryId}
           type="file"
           accept="image/*"
+          onChange={handleImportSignatureImage}
+          className="sr-only"
+        />
+        <input
+          id={sigCameraId}
+          type="file"
+          accept="image/*"
+          capture="environment"
           onChange={handleImportSignatureImage}
           className="sr-only"
         />
@@ -504,23 +498,149 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
               )}
             </div>
           </>
+        ) : activeTab === 'stamp' ? (
+          <div className="space-y-3">
+            {/* Quick Vietnamese Office Stamp Presets */}
+            <div className="flex flex-wrap gap-1.5">
+              {OFFICE_STAMP_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => {
+                    setStampPreset(preset.id);
+                    setStampText(preset.defaultText);
+                    setStampSubText(preset.defaultSubText);
+                    setStampColor(preset.defaultColor);
+                    setStampShape(preset.defaultShape);
+                    setSigName(`Dấu ${preset.label}`);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-extrabold border transition-all ${
+                    stampPreset === preset.id
+                      ? 'border-[#1C2420] bg-[#1C2420] text-white'
+                      : 'border-[#DCE5D9] bg-[#F7F9F5] text-[#1C2420] hover:bg-[#EEF3EC]'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Live transparent preview */}
+            <div
+              className="rounded-2xl border border-[#DCE5D9] p-4 flex items-center justify-center min-h-[150px]"
+              style={{
+                backgroundImage:
+                  'linear-gradient(45deg, #EEF3EC 25%, transparent 25%), linear-gradient(-45deg, #EEF3EC 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #EEF3EC 75%), linear-gradient(-45deg, transparent 75%, #EEF3EC 75%)',
+                backgroundSize: '16px 16px',
+                backgroundPosition: '0 0, 0 8px, 8px -8px, -8px 0px',
+                backgroundColor: '#FFFFFF',
+              }}
+            >
+              {stampPreviewUrl && (
+                <img src={stampPreviewUrl} alt="Xem trước con dấu" className="max-h-36 max-w-full object-contain" />
+              )}
+            </div>
+
+            <div className="rounded-2xl bg-[#F7F9F5] border border-[#E2EAE0] p-3.5 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-bold text-[#56655C]">Nội dung con dấu</span>
+                  <input
+                    type="text"
+                    value={stampText}
+                    onChange={(e) => {
+                      setStampPreset('custom');
+                      setStampText(e.target.value);
+                    }}
+                    className="w-full min-h-[38px] px-3 rounded-xl bg-white border border-[#DCE5D9] text-xs font-extrabold uppercase text-[#1C2420]"
+                  />
+                </label>
+                <div className="space-y-1">
+                  <span className="text-[11px] font-bold text-[#56655C]">Kiểu khung dấu</span>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setStampShape('rect')}
+                      className={`min-h-[38px] rounded-xl text-xs font-bold ${
+                        stampShape === 'rect' ? 'bg-[#1C2420] text-white' : 'bg-white border border-[#DCE5D9]'
+                      }`}
+                    >
+                      Chữ nhật
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStampShape('round')}
+                      className={`min-h-[38px] rounded-xl text-xs font-bold ${
+                        stampShape === 'round' ? 'bg-[#1C2420] text-white' : 'bg-white border border-[#DCE5D9]'
+                      }`}
+                    >
+                      Dấu tròn
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  {STAMP_COLORS.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => setStampColor(c.id)}
+                      className={`min-h-[34px] px-2.5 rounded-xl text-[11px] font-bold border ${
+                        stampColor === c.id ? 'border-[#1C2420] bg-white' : 'border-transparent bg-white/60 text-[#56655C]'
+                      }`}
+                    >
+                      <span
+                        className="inline-block w-2.5 h-2.5 rounded-full mr-1 align-middle"
+                        style={{ backgroundColor: c.id }}
+                      />
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1C2420] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={stampIncludeDate}
+                    onChange={(e) => setStampIncludeDate(e.target.checked)}
+                    className="w-4 h-4 accent-[#2F855A]"
+                  />
+                  <span>Kèm ngày hôm nay</span>
+                </label>
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="space-y-3">
             {!processedImgUrl ? (
-              <label
-                htmlFor={sigGalleryId}
-                className="cursor-pointer flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed border-[#A6C7B3] bg-[#F5FBF7] hover:bg-[#EAF6EE] p-7 text-center transition-colors"
-              >
-                <div className="w-12 h-12 rounded-2xl bg-[#E2F3E9] text-[#2F855A] flex items-center justify-center">
+              <div className="rounded-2xl border-2 border-dashed border-[#A6C7B3] bg-[#F5FBF7] p-5 text-center space-y-3.5">
+                <div className="w-12 h-12 rounded-2xl bg-[#E2F3E9] text-[#2F855A] flex items-center justify-center mx-auto">
                   <Upload className="w-5 h-5" />
                 </div>
                 <div className="space-y-1">
-                  <p className="text-sm font-bold text-[#1C2420]">Chọn ảnh chữ ký hoặc con dấu từ máy</p>
+                  <p className="text-sm font-extrabold text-[#1C2420]">Chụp chữ ký trên giấy trắng hoặc chọn ảnh</p>
                   <p className="text-xs text-[#56655C]">
-                    Hỗ trợ ảnh PNG trong suốt hoặc ảnh chụp chữ ký trên giấy trắng — tự động tách nền sạch.
+                    Tự động cân bằng bóng sáng &amp; tách sạch nền giấy thành chữ ký PNG trong suốt sắc nét.
                   </p>
                 </div>
-              </label>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <label
+                    htmlFor={sigCameraId}
+                    className="cursor-pointer min-h-[42px] px-4 rounded-xl bg-[#2F855A] text-white text-xs font-extrabold hover:bg-[#246A47] inline-flex items-center gap-1.5"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Chụp chữ ký trên giấy</span>
+                  </label>
+                  <label
+                    htmlFor={sigGalleryId}
+                    className="cursor-pointer min-h-[42px] px-4 rounded-xl bg-[#1C2420] text-white text-xs font-bold hover:bg-[#2F3B35] inline-flex items-center gap-1.5"
+                  >
+                    <ImagePlus className="w-4 h-4" />
+                    <span>Chọn từ Thư viện ảnh</span>
+                  </label>
+                </div>
+              </div>
             ) : (
               <>
                 {/* Checkerboard preview to verify clean transparency */}
@@ -539,16 +659,25 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                     alt="Xem trước ảnh chữ ký"
                     className="max-h-40 max-w-full object-contain"
                   />
-                  <label
-                    htmlFor={sigGalleryId}
-                    className="cursor-pointer absolute top-2.5 right-2.5 min-h-[34px] px-3 rounded-xl bg-white/95 border border-[#DCE5D9] text-[11px] font-bold text-[#1C2420] hover:bg-[#EEF3EC] inline-flex items-center gap-1.5 shadow-xs"
-                  >
-                    <ImagePlus className="w-3.5 h-3.5 text-[#2F855A]" />
-                    <span>Đổi ảnh</span>
-                  </label>
+                  <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                    <label
+                      htmlFor={sigCameraId}
+                      className="cursor-pointer min-h-[32px] px-2.5 rounded-xl bg-white/95 border border-[#DCE5D9] text-[11px] font-bold text-[#1C2420] hover:bg-[#EEF3EC] inline-flex items-center gap-1 shadow-xs"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-[#2F855A]" />
+                      <span>Chụp lại</span>
+                    </label>
+                    <label
+                      htmlFor={sigGalleryId}
+                      className="cursor-pointer min-h-[32px] px-2.5 rounded-xl bg-white/95 border border-[#DCE5D9] text-[11px] font-bold text-[#1C2420] hover:bg-[#EEF3EC] inline-flex items-center gap-1 shadow-xs"
+                    >
+                      <ImagePlus className="w-3.5 h-3.5 text-[#2F855A]" />
+                      <span>Đổi ảnh</span>
+                    </label>
+                  </div>
                 </div>
 
-                {/* Clean transparency & ink enhancement controls */}
+                {/* Clean transparency, ink tint & enhancement controls */}
                 <div className="rounded-2xl bg-[#F7F9F5] border border-[#E2EAE0] p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-[#1C2420]">
@@ -558,7 +687,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                         onChange={(e) => setRemoveWhiteBg(e.target.checked)}
                         className="w-4 h-4 accent-[#2F855A] rounded"
                       />
-                      <span>Tách nền trắng tự động</span>
+                      <span>Tách nền giấy khử bóng</span>
                     </label>
 
                     <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-semibold text-[#1C2420]">
@@ -573,10 +702,35 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                     </label>
                   </div>
 
+                  {/* Ink color tint selector */}
+                  <div className="space-y-1">
+                    <span className="text-[11px] font-semibold text-[#56655C]">Đổi màu mực chữ ký</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {INK_TINT_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setInkTint(opt.id)}
+                          className={`min-h-[32px] px-2.5 rounded-xl text-[11px] font-bold border ${
+                            inkTint === opt.id
+                              ? 'border-[#1C2420] bg-white text-[#1C2420]'
+                              : 'border-[#E2EAE0] bg-white/60 text-[#56655C]'
+                          }`}
+                        >
+                          <span
+                            className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle"
+                            style={{ backgroundColor: opt.dot }}
+                          />
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   {removeWhiteBg && (
                     <label className="block space-y-1">
                       <div className="flex items-center justify-between text-[11px] text-[#56655C]">
-                        <span>Mức lọc nền giấy (kéo giảm nếu nền giấy hơi xám)</span>
+                        <span>Độ sạch nền giấy (tăng để xóa sạch hơn, giảm nếu nét bút mờ)</span>
                         <span className="font-mono font-semibold text-[#1C2420]">{bgThreshold}</span>
                       </div>
                       <input
@@ -635,7 +789,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
                 <span>Xóa hết</span>
               </button>
             </>
-          ) : (
+          ) : activeTab === 'image' ? (
             <label
               htmlFor={sigGalleryId}
               className="cursor-pointer min-h-[44px] px-3.5 rounded-xl border border-[#DCE5D9] text-xs font-semibold text-[#1C2420] hover:bg-[#EEF3EC] flex items-center gap-1.5"
@@ -643,7 +797,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
               <ImagePlus className="w-4 h-4 text-[#2F855A]" />
               <span>{processedImgUrl ? 'Chọn ảnh khác' : 'Chọn ảnh'}</span>
             </label>
-          )}
+          ) : null}
           <button
             type="button"
             disabled={!canSave}
@@ -651,7 +805,7 @@ export const SignaturePadModal: React.FC<SignaturePadModalProps> = ({
             className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#2F855A] text-white text-sm font-bold disabled:opacity-40 hover:bg-[#246A47] flex items-center justify-center gap-1.5"
           >
             <Check className="w-4 h-4" />
-            <span>Lưu & Dùng chữ ký này</span>
+            <span>{activeTab === 'stamp' ? 'Lưu & Dùng con dấu này' : 'Lưu & Dùng chữ ký này'}</span>
           </button>
         </div>
       </div>
