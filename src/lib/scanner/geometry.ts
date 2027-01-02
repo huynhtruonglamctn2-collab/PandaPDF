@@ -519,12 +519,13 @@ export function estimateTrueRectAspect(
   const botW = Math.hypot(srcPts[2][0] - srcPts[3][0], srcPts[2][1] - srcPts[3][1]);
   const leftH = Math.hypot(srcPts[3][0] - srcPts[0][0], srcPts[3][1] - srcPts[0][1]);
   const rightH = Math.hypot(srcPts[2][0] - srcPts[1][0], srcPts[2][1] - srcPts[1][1]);
-  const avgW = (topW + botW) * 0.5;
-  const avgH = (leftH + rightH) * 0.5;
-  const naiveAspect = avgW / Math.max(1, avgH);
+  const maxW = Math.max(topW, botW);
+  const maxH = Math.max(leftH, rightH);
+  const naiveAspect = maxW / Math.max(1, maxH);
 
   const u0 = imgW * 0.5;
   const v0 = imgH * 0.5;
+  // m1=TL, m2=TR, m3=BL, m4=BR (homogeneous rays with z=1)
   const m1x = srcPts[0][0] - u0;
   const m1y = srcPts[0][1] - v0;
   const m2x = srcPts[1][0] - u0;
@@ -534,37 +535,64 @@ export function estimateTrueRectAspect(
   const m3x = srcPts[3][0] - u0;
   const m3y = srcPts[3][1] - v0;
 
-  const detBase = (m2x - m4x) * (m3y - m4y) - (m2y - m4y) * (m3x - m4x);
-  if (Math.abs(detBase) < 1e-3) return naiveAspect;
+  // Triple scalar products: (a × b) · c
+  const triple = (
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    cx: number,
+    cy: number
+  ) => (ay - by) * cx + (bx - ax) * cy + (ax * by - ay * bx);
 
-  const k2 = ((m1x - m4x) * (m3y - m4y) - (m1y - m4y) * (m3x - m4x)) / detBase;
-  const k3 = ((m2x - m4x) * (m1y - m4y) - (m2y - m4y) * (m1x - m4x)) / detBase;
-  if (!Number.isFinite(k2) || !Number.isFinite(k3) || Math.abs(k2 - 1) + Math.abs(k3 - 1) < 0.04) {
+  const d2 = triple(m2x, m2y, m4x, m4y, m3x, m3y);
+  const d3 = triple(m3x, m3y, m4x, m4y, m2x, m2y);
+  if (Math.abs(d2) < 1e-4 || Math.abs(d3) < 1e-4) return naiveAspect;
+
+  const k2 = triple(m1x, m1y, m4x, m4y, m3x, m3y) / d2;
+  const k3 = triple(m1x, m1y, m4x, m4y, m2x, m2y) / d3;
+  if (!Number.isFinite(k2) || !Number.isFinite(k3) || k2 <= 0 || k3 <= 0) {
     return naiveAspect;
   }
 
-  const numF = -(
-    (k2 * m2x - m1x) * (k3 * m3x - m1x) +
-    (k2 * m2y - m1y) * (k3 * m3y - m1y)
-  );
-  const denF = (k2 - 1) * (k3 - 1);
-  if (Math.abs(denF) < 1e-5) return naiveAspect;
-  const fSq = numF / denF;
-  const minF = Math.min(imgW, imgH) * 0.42;
-  const maxF = Math.max(imgW, imgH) * 3.4;
-  if (!Number.isFinite(fSq) || fSq < minF * minF || fSq > maxF * maxF) {
+  // If the camera is virtually perpendicular, naive aspect is already exact
+  if (Math.abs(k2 - 1) + Math.abs(k3 - 1) < 0.015) {
     return naiveAspect;
   }
 
-  const wSq = (k2 * m2x - m1x) ** 2 + (k2 * m2y - m1y) ** 2 + (k2 - 1) ** 2 * fSq;
-  const hSq = (k3 * m3x - m1x) ** 2 + (k3 * m3y - m1y) ** 2 + (k3 - 1) ** 2 * fSq;
-  if (wSq <= 1 || hSq <= 1) return naiveAspect;
+  const n2x = k2 * m2x - m1x;
+  const n2y = k2 * m2y - m1y;
+  const n2z = k2 - 1;
+  const n3x = k3 * m3x - m1x;
+  const n3y = k3 * m3y - m1y;
+  const n3z = k3 - 1;
+
+  // Typical phone main camera focal length (~26-28mm eq ≈ 0.78 × image long edge).
+  // Solving for f directly breaks down on single-axis tilts (k2≈1 or k3≈1), which is the
+  // #1 real-world phone scanning pose! Only use solved f when BOTH axes tilt strongly and
+  // the solved focal length falls inside realistic camera bounds.
+  const longSide = Math.max(imgW, imgH, 1);
+  let f = 0.78 * longSide;
+  if (Math.abs(n2z) > 0.08 && Math.abs(n3z) > 0.08) {
+    const fSqSolved = -(n2x * n3x + n2y * n3y) / (n2z * n3z);
+    const minF = longSide * 0.55;
+    const maxF = longSide * 1.85;
+    if (Number.isFinite(fSqSolved) && fSqSolved >= minF * minF && fSqSolved <= maxF * maxF) {
+      f = Math.sqrt(fSqSolved);
+    }
+  }
+
+  const invFSq = 1 / (f * f);
+  const wSq = (n2x * n2x + n2y * n2y) * invFSq + n2z * n2z;
+  const hSq = (n3x * n3x + n3y * n3y) * invFSq + n3z * n3z;
+  if (wSq <= 1e-9 || hSq <= 1e-9) return naiveAspect;
 
   const estAspect = Math.sqrt(wSq / hSq);
+  // Allow steep oblique angles up to ~60° while rejecting degenerate wild quads
   if (
     !Number.isFinite(estAspect) ||
-    estAspect < naiveAspect * 0.68 ||
-    estAspect > naiveAspect * 1.48
+    estAspect < naiveAspect * 0.42 ||
+    estAspect > naiveAspect * 2.35
   ) {
     return naiveAspect;
   }

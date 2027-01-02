@@ -88,13 +88,11 @@ export function resolveWarpOutputSize(
   // Clamp aspect ratio within physically sane bounds to prevent distorted strips
   targetAspect = clamp(targetAspect, 0.25, 3.8);
 
-  const maxEdgeRaw = Math.max(outW, outH);
-  if (targetAspect >= 1) {
-    outW = Math.max(120, Math.round(maxEdgeRaw));
-    outH = Math.max(120, Math.round(maxEdgeRaw / targetAspect));
+  // Expand the perspective-foreshortened axis to match targetAspect (never shrink the sharp axis!)
+  if (outW / Math.max(1, outH) < targetAspect) {
+    outW = Math.max(120, Math.round(outH * targetAspect));
   } else {
-    outH = Math.max(120, Math.round(maxEdgeRaw));
-    outW = Math.max(120, Math.round(maxEdgeRaw * targetAspect));
+    outH = Math.max(120, Math.round(outW / targetAspect));
   }
 
   const rawLong = Math.max(outW, outH);
