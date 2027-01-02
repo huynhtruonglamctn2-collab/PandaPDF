@@ -9,3 +9,4 @@ export * from './cornerSnap';
 export * from './pageQuality';
 export * from './submitPresets';
 export * from './edgeRefinements';
+export * from './proFilters';

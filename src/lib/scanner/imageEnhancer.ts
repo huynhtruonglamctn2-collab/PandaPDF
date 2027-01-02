@@ -1,6 +1,12 @@
 import { FilterPreset } from '../../types';
 import { clamp, clampByte, smoothstep } from './geometry';
 import { buildIntegralImages, queryIntegralMeanStd } from './features';
+import {
+  applyInkSaverEcoFilter,
+  applyNoHandwritingFilter,
+  applyNoWatermarkFilter,
+  applyProtectedMagicProFilter,
+} from './proFilters';
 
 /**
  * 1) Fast Edge-Preserving Bilateral Denoising (5x5 Spatial + Luminance Range Kernel).
@@ -819,6 +825,22 @@ export function applyProCvFilterRgba(
       return true;
     case 'screen-enhance':
       applyScreenEnhanceFilter(data, w, h);
+      applyBrightnessContrastRgba(data, brightness, contrast);
+      return true;
+    case 'pro-clean':
+      applyProtectedMagicProFilter(data, w, h);
+      applyBrightnessContrastRgba(data, brightness, contrast);
+      return true;
+    case 'no-handwriting':
+      applyNoHandwritingFilter(data, w, h);
+      applyBrightnessContrastRgba(data, brightness, contrast);
+      return true;
+    case 'no-watermark':
+      applyNoWatermarkFilter(data, w, h);
+      applyBrightnessContrastRgba(data, brightness, contrast);
+      return true;
+    case 'ink-saver':
+      applyInkSaverEcoFilter(data, w, h);
       applyBrightnessContrastRgba(data, brightness, contrast);
       return true;
     default:
