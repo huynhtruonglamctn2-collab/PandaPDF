@@ -32,6 +32,12 @@ import {
   extractImageFeatures,
   sampleBilinearF32,
 } from './features';
+import {
+  bestCurvedSideSupport,
+  isPrintedPhotoOnWrittenPaper,
+  recoverColoredHeader,
+  trimBackgroundRim,
+} from './edgeRefinements';
 
 export const DEFAULT_FALLBACK_QUAD: Quad = [
   { x: 0.05, y: 0.05 },
@@ -213,7 +219,8 @@ function computeOtsuThreshold(gray: Uint8Array): number {
  */
 function generateContourCandidates(
   feat: ImageFeatureMaps,
-  mode: ScanDetectionMode
+  mode: ScanDetectionMode,
+  rgba?: Uint8ClampedArray
 ): RawCandidate[] {
   const { w, h, bgL, bgC, cannyEdges, luma } = feat;
   const n = w * h;
@@ -334,6 +341,39 @@ function generateContourCandidates(
     }
     for (const q of extractQuadsFromBinaryMask(mask5, w, h, 0.06, 0.9)) {
       out.push({ corners: q, source: 'contour' });
+    }
+  }
+
+  // Mask 6 (Package A — HSV Saturation Separation):
+  // White/neutral paper sitting on a pale tinted desk (cream, light wood, pastel mat) has almost
+  // the same luminance as the desk, but much lower HSV saturation. Otsu-thresholding saturation
+  // isolates the neutral sheet cleanly!
+  if (mode === 'document' && rgba && rgba.length >= n * 4) {
+    const sat = new Uint8Array(n);
+    let satMax = 0;
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const mx = r > g ? (r > b ? r : b) : g > b ? g : b;
+      const mn = r < g ? (r < b ? r : b) : g < b ? g : b;
+      const s = mx > 12 ? Math.round(((mx - mn) * 255) / mx) : 0;
+      sat[i] = s;
+      if (s > satMax) satMax = s;
+    }
+    if (satMax >= 24) {
+      const otsuSat = computeOtsuThreshold(sat);
+      if (otsuSat >= 14 && otsuSat <= 165) {
+        const mask6 = new Uint8Array(n);
+        for (let i = 0; i < n; i++) {
+          if (sat[i] <= otsuSat && bgL[i] >= Math.max(70, p30)) {
+            mask6[i] = 1;
+          }
+        }
+        for (const q of extractQuadsFromBinaryMask(mask6, w, h, 0.06, 0.92)) {
+          out.push({ corners: q, source: 'contour' });
+        }
+      }
     }
   }
 
@@ -1047,7 +1087,17 @@ function scoreCandidateQuad(
       stSum += stepEvs[i];
       crSum += creaseEvs[i];
     }
-    sideScores.push(sSum / keepN);
+    let sideScore = sSum / keepN;
+    // Package A — Curved-Side Support: gently curled sheets or bowed book pages lose straight-line
+    // edge hits near the midpoint; recover support along a mild parabolic arch (±1.6%..±3.2%).
+    if (mode === 'document' && sideScore < 0.65) {
+      const bent = bestCurvedSideSupport(feat, p0, p1);
+      const bentScore = clamp(bent.edge - Math.abs(bent.bend) * 1.1, 0, 0.92);
+      if (bentScore > sideScore) {
+        sideScore = sideScore * 0.35 + bentScore * 0.65;
+      }
+    }
+    sideScores.push(sideScore);
     sideSteps.push(stSum / keepN);
     sideCreases.push(crSum / keepN);
   }
@@ -1760,7 +1810,7 @@ export function detectDocumentInRgba(
   }
 
   if (flags.enableContourDetector) {
-    rawCandidates.push(...generateContourCandidates(searchFeat, detectionMode));
+    rawCandidates.push(...generateContourCandidates(searchFeat, detectionMode, rgba));
   }
   if (flags.enableLineDetector) {
     rawCandidates.push(...generateHoughLineCandidates(searchFeat, detectionMode));
@@ -1886,9 +1936,19 @@ export function detectDocumentInRgba(
     }
   }
 
-  const winner = uniqueRanked[0];
+  // Package A — Printed-Photo-on-Paper Guard:
+  // If a top-ranked small box is actually a dark photo/chart printed on a brighter written page,
+  // skip it and pick the next valid enclosing document candidate instead.
+  let winner: (typeof uniqueRanked)[number] | undefined = uniqueRanked[0];
+  if (detectionMode === 'document' && !seedExplicit && uniqueRanked.length > 0) {
+    const nonPhoto = uniqueRanked.find(
+      (item) => !isPrintedPhotoOnWrittenPaper(searchFeat, item.cand.corners)
+    );
+    winner = nonPhoto;
+  }
+
   const accepted =
-    Boolean(winner) &&
+    winner !== undefined &&
     winner.cand.breakdown.totalScore >= minAcceptScore &&
     winner.cand.breakdown.edgeSupport >= 0.34 &&
     (detectionMode === 'screen' ||
@@ -1921,8 +1981,18 @@ export function detectDocumentInRgba(
     };
   }
 
-  // Stage 4: 2D Trimmed-RANSAC Sub-Pixel Edge & Corner Refinement on the winning quad
+  // Stage 3C (Package A — Header Recovery & Background Rim Trimming):
+  // Repairs the two classic single-side mis-crops in document mode:
+  //  - trimBackgroundRim: pulls back a side that snapped onto a desk/folder behind the paper
+  //  - recoverColoredHeader: expands a side that stopped at a colored banner on the top/side of the sheet
   let finalCorners = winner.cand.corners;
+  if (detectionMode === 'document' && !trackingLocked && dedupedRaw.length >= 2) {
+    const allCandQuads = dedupedRaw.map((r) => r.corners);
+    finalCorners = trimBackgroundRim(finalCorners, allCandQuads, searchFeat);
+    finalCorners = recoverColoredHeader(finalCorners, allCandQuads, searchFeat);
+  }
+
+  // Stage 4: 2D Trimmed-RANSAC Sub-Pixel Edge & Corner Refinement on the winning quad
   if (flags.enableSubpixelCornerRefinement) {
     finalCorners = refineQuadCornersInRgba(rgba, w, h, finalCorners, {
       detectionMode,
